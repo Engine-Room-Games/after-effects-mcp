@@ -209,17 +209,51 @@ export async function installPanel(
   const existing = fs.lstatSync(target, { throwIfNoEntry: false });
   if (existing?.isSymbolicLink() && !opts.force) {
     const linkTarget = fs.readlinkSync(target);
+    const notes = [
+      `Left the existing symlinked panel alone (it points at ${linkTarget}).`,
+      "That is a development install, so it already tracks its source. Pass force:true to replace it with a copy.",
+    ];
+    // `ws` is not one of the panel's own files, so the link does not track it:
+    // it is copied in beside them (scripts/install-panel.mjs --symlink), and an
+    // `npm install` or `npm update` in the checkout prunes it again, because
+    // workspaces hoist it to the root — where the CEP process cannot resolve
+    // it. Measured 2026-12-02 on a macOS dev install: a symlinked panel that
+    // worked the day before hung at "starting…" after a semver `npm update`,
+    // and every path here answered "left alone / nothing to do". The link is
+    // kept; only the vendored copy is replaced, and only when it is not usable.
+    const devWs = path.join(source, "node_modules", "ws");
+    if (isWsModuleDir(devWs)) {
+      return {
+        ok: true,
+        panelPath: target,
+        actions: [],
+        changed: false,
+        restartAfterEffects: false,
+        rebootRecommended: false,
+        notes,
+        signed: isSignedPanel(target),
+      };
+    }
+    fs.mkdirSync(path.dirname(devWs), { recursive: true });
+    fs.rmSync(devWs, { recursive: true, force: true });
+    copyRecursive(ws, devWs);
+    if (!isWsModuleDir(devWs)) {
+      throw new Error(
+        `Copying \`ws\` from ${ws} to ${devWs} did not produce a usable copy. The symlinked panel at ${target} ` +
+          "cannot start without it; the link itself was not touched."
+      );
+    }
     return {
       ok: true,
       panelPath: target,
-      actions: [],
-      changed: false,
-      restartAfterEffects: false,
-      rebootRecommended: false,
-      notes: [
-        `Left the existing symlinked panel alone (it points at ${linkTarget}).`,
-        "That is a development install, so it already tracks its source. Pass force:true to replace it with a copy.",
+      actions: [
+        `Re-vendored the \`ws\` module into the symlinked panel at ${devWs}; it had been pruned from the ` +
+          "checkout, so the panel could not start.",
       ],
+      changed: true,
+      restartAfterEffects: true,
+      rebootRecommended: false,
+      notes: [...notes, "Only the vendored `ws` was written; the panel's own files were not touched."],
       signed: isSignedPanel(target),
     };
   }

@@ -16,7 +16,10 @@
 // the half-updated state #262 is about. The live-AE part of the dev loop is
 // `/reload-jsx` after the link exists, and that does not come through here. The
 // one thing allowed with AE open is a no-op: the link already points at this
-// working copy, so there is nothing to write.
+// working copy, so there is nothing to write. That no-op is checked rather
+// than assumed — `ws` sits beside the panel's files, not in them, and an
+// `npm install` in the checkout prunes it, leaving a link that is fine and a
+// panel that cannot start (2026-12-02). With AE open that is only reported.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -28,6 +31,7 @@ const {
   panelSourceDir,
   wsModuleDir,
   copyRecursive,
+  isWsModuleDir,
   isSupportedPlatform,
   afterEffectsProcess,
 } = await loadSetup();
@@ -52,6 +56,14 @@ const ae = await afterEffectsProcess();
 if (ae.state !== "not-running" && !(ae.state === "unknown" && aeClosed)) {
   const source = panelSourceDir();
   if (symlink && ae.state === "running" && source && alreadyLinked(source, installedPanelDir())) {
+    const devWs = path.join(source, "node_modules", "ws");
+    if (!isWsModuleDir(devWs)) {
+      console.error(`Already symlinked ${installedPanelDir()} -> ${source}, but the panel's \`ws\` module is missing at ${devWs}.`);
+      console.error("The panel cannot start without it (an \`npm install\` or \`npm update\` in this checkout prunes it).");
+      console.error("Nothing was written because After Effects is open. Quit After Effects completely,");
+      console.error("run this again (either mode re-vendors \`ws\`), then reopen After Effects.");
+      process.exit(1);
+    }
     console.log(`Already symlinked ${installedPanelDir()} -> ${source}; nothing to do. Use /reload-jsx for .jsx edits.`);
     process.exit(0);
   }
