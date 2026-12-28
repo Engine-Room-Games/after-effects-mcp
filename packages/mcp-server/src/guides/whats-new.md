@@ -73,12 +73,13 @@ only quitting and reopening After Effects will.
   reported, answered the prompt on `delete_comp`, `purge_unused_footage` and
   `revert_comp` themselves without showing it, and the error said the user had
   declined. It now says what the app answered and how fast, and that the two
-  cannot be told apart. The call is still refused. A user whose app never shows
+  cannot be told apart. The call is still refused; make it again only if the
+  user asks. No answer in time and a failed prompt have their own wording, and
+  neither is a no. A user whose app never shows
   the prompt can set `AE_MCP_SKIP_CONFIRM=1` in the server's configuration and
   restart the app; the three then run without asking, so it is theirs to
   decide. The default still asks (issue #313).
-  supersedes: delete_comp does not work in the Claude desktop app
-  supersedes: use run_jsx with comp.remove() because delete_comp is always declined
+  supersedes: a declined prompt is the user's answer
 
 ## 0.6.1
 

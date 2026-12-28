@@ -176,17 +176,24 @@ is a full comp in the user's project: `delete_checkpoints` when you are done.
 confirmation prompt, `delete_comp`, `purge_unused_footage` and `revert_comp`
 put the question to the person before anything changes — `revert_comp` also
 offers to save the current state first. A `run_batch` containing any of them
-asks once for the whole batch before any of it runs. A declined, dismissed or unanswered
-prompt comes back as an error saying the tool **was not run** and nothing was
-changed. Do not call it again or do the same thing another way. Do not report
-that the user refused, either: some apps answer the prompt themselves without
-showing it, and the error cannot tell you which happened. Ask the user whether
-they saw a prompt. If they did, that was their answer. If not, say their app
-never showed it; they can delete a comp by hand in the Project panel, or turn
-the prompts off with `AE_MCP_SKIP_CONFIRM=1` in the server's configuration —
-their change to make, not yours. Writes you issue while the prompt is open wait
-behind it, so they still land in the order you issued them. With the prompts
-off, and on other clients, nothing is asked and the calls run at once.
+asks once for the whole batch before any of it runs. Without a yes, the
+call comes back as an error saying the tool **was not run** and nothing was
+changed. Tell the user it was not done, and do not call it again or do the same
+thing another way unless they ask you to. The error says which case it is:
+
+- **The app answered "decline" or "cancel".** Do not report that the user
+  refused: some apps answer the prompt themselves without showing it, and the
+  error cannot tell which happened. Ask whether they saw a prompt. If they did,
+  that was their answer. If not, they can delete a comp by hand in the Project
+  panel, or turn the prompts off with `AE_MCP_SKIP_CONFIRM=1` in the server's
+  configuration — their change to make, not yours.
+- **Nobody answered in time.** Not a no: they may just be away.
+- **The prompt failed.** They may have answered, even with a yes, or never have
+  seen it.
+
+Writes you issue while the prompt is open wait behind it, so they still land in
+the order you issued them. With the prompts off, and on other clients, nothing
+is asked and the calls run at once.
 
 ## Screenshots are a diagnostic, not a feedback loop
 

@@ -17,8 +17,9 @@
 // - a timeout is a refusal, and only a client answering "method not found"
 //   falls back to today's behaviour — never on the client's message text;
 // - a decline or cancel is reported as the client's answer, not as the user's,
-//   since some hosts send one without showing anything (issue #313), and
-//   AE_MCP_SKIP_CONFIRM, the user's way out of that, turns on only on a plain yes.
+//   since some hosts send one without showing anything (issue #313);
+// - a timeout or a failed prompt is not called an answer and offers no switch;
+// - AE_MCP_SKIP_CONFIRM turns the prompts off only on a plain yes.
 //
 //   node tests/unit/elicitation.mjs
 
@@ -204,12 +205,43 @@ for (const action of ["decline", "cancel"]) {
       assert.doesNotMatch(text(res), /the user (declined|dismissed)/, "claims an answer nobody may have given");
       assert.match(text(res), new RegExp(`the app answered "${action}" to the confirmation prompt, \\d+ ms after`));
       assert.match(text(res), /cannot tell that from the user's own no/);
-      assert.match(text(res), new RegExp(`Do not call ${name} again or do the same thing another way`));
-      assert.match(text(res), /ask the user whether they saw a prompt/);
+      assert.match(text(res), new RegExp(`do not call ${name} again or do the same thing another way unless they ask you to`));
+      assert.match(text(res), /ask whether they saw a prompt/);
       assert.match(text(res), /AE_MCP_SKIP_CONFIRM=1/);
     }
   });
 }
+
+const prompt = { message: "Delete?", requestedSchema: { type: "object", properties: {} } };
+
+/** Neither is the user's answer nor an app answering by itself, so neither may say so or offer the switch. */
+function assertNotAnAnswer(message, tool) {
+  assert.match(message, /Nothing in the After Effects project was changed/);
+  assert.doesNotMatch(message, /AE_MCP_SKIP_CONFIRM/, "offers to remove the prompt over something else");
+  assert.doesNotMatch(message, /that was their answer/);
+  assert.doesNotMatch(message, /never showed them|answer this prompt themselves/);
+  assert.match(message, new RegExp(`call ${tool} again only when they ask you to`), "a retry the user asks for must be allowed");
+}
+
+await check("no answer in time: says the user may be away, not that the app hid the prompt", async () => {
+  const waitForAbort = (_p, sig) => new Promise((_, rej) => sig.addEventListener("abort", () => rej(new Error("aborted"))));
+  const out = await confirmWithUser("delete_comp", { compId: 1 }, prompt, waitForAbort, undefined, undefined, 50);
+  assert.equal(out.proceed, false);
+  assert.match(out.message, /nobody answered/);
+  assert.match(out.message, /not a no: the user may be away/);
+  assertNotAnAnswer(out.message, "delete_comp");
+});
+
+await check("a yes that fails the schema check is not reported as the user's no", async () => {
+  seen.length = 0;
+  reply = { action: "accept", content: { saveCurrent: "yes" } };
+  const res = await asked.client.callTool({ name: "revert_comp", arguments: { checkpointId: 50 } });
+  assert.equal(res.isError, true, text(res));
+  assert.ok(!ops().includes("revert_comp"));
+  assert.match(text(res), /the confirmation prompt failed/);
+  assert.match(text(res), /they may have answered, even with a yes/);
+  assertNotAnAnswer(text(res), "revert_comp");
+});
 
 await check("AE_MCP_SKIP_CONFIRM: nothing is asked or pre-read, even on a client that would decline", async () => {
   process.env.AE_MCP_SKIP_CONFIRM = "1";
@@ -573,8 +605,6 @@ await check("the call cancelled while the prompt is open runs nothing", async ()
 // ---------------------------------------------------------------------------
 // confirmWithUser on its own: the failure modes a stub client cannot easily produce.
 // ---------------------------------------------------------------------------
-
-const prompt = { message: "Delete?", requestedSchema: { type: "object", properties: {} } };
 
 await check("no answer in time is a refusal, never a yes", async () => {
   const waitForAbort = (_p, sig) => new Promise((_, rej) => sig.addEventListener("abort", () => rej(new Error("aborted"))));
