@@ -183,13 +183,14 @@ thing another way unless they ask you to. The error says which case it is:
 
 - **The app answered "decline" or "cancel".** Do not report that the user
   refused: some apps answer the prompt themselves without showing it, and the
-  error cannot tell which happened. Ask whether they saw a prompt. If they did,
-  that was their answer. If not, they can delete a comp by hand in the Project
-  panel, or turn the prompts off with `AE_MCP_SKIP_CONFIRM=1` in the server's
-  configuration — their change to make, not yours.
+  error cannot tell which happened. Ask whether they saw a prompt. If they did, a
+  "decline" was their answer; a "cancel" means they closed it without choosing,
+  so ask what they want. If not, and no hook or policy of theirs answered, they
+  can delete a comp by hand in the Project panel, or turn the prompts off with
+  `AE_MCP_SKIP_CONFIRM=1` in the server's configuration — their change to make,
+  not yours.
 - **Nobody answered in time.** Not a no: they may just be away.
-- **The prompt failed.** They may have answered, even with a yes, or never have
-  seen it.
+- **The prompt failed.** They may have answered yes or no, or never have seen it.
 
 Writes you issue while the prompt is open wait behind it, so they still land in
 the order you issued them. With the prompts off, and on other clients, nothing

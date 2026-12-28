@@ -311,20 +311,27 @@ export function notRunMessage(
  */
 
 /**
- * The app answered "decline" or "cancel". That may be the user's no, or a host
- * with no prompt to show answering for them (the Claude Agent SDK does,
- * documented, when its host sets no `onElicitation`; measured at 2 ms). Speed
- * is reported and never acted on: an instant "decline" can also be a hook or
- * policy the user set up to say no. The only case that names the skip switch,
+ * The app answered "decline" or "cancel". That may be the user, or a host with
+ * no prompt to show answering for them (the Claude Agent SDK does, documented,
+ * when its host sets no `onElicitation`; measured at 2 ms). The spec makes a
+ * decline an explicit no and a cancel a dismissal without a choice, so only a
+ * decline the user saw is called their answer. Speed is reported and never
+ * acted on: an instant answer can also be a hook or policy the user set up,
+ * which the text says to leave alone. The only case that names the skip switch,
  * because it is the only one an app answering by itself explains.
  */
-function afterDecline(tool: string): string {
+function afterDecline(tool: string, action: "decline" | "cancel"): string {
+  const theirs = action === "decline" ? "the user's own no" : "the user closing it without choosing";
+  const seen =
+    action === "decline"
+      ? "If they saw it, that was their answer."
+      : "If they saw it, they closed it without choosing, which is neither a yes nor a no: ask what they want.";
   return (
-    `Some apps answer this prompt themselves without ever showing it, and the server cannot tell that from the user's own no. ` +
+    `Some apps answer this prompt themselves without ever showing it, and the server cannot tell that from ${theirs}. ` +
     `Tell the user it was not done and ask whether they saw a prompt; do not call ${tool} again or do the same thing another way unless they ask you to. ` +
-    `If they saw it, that was their answer. If they did not, their app never showed them the question, ` +
-    `and they can turn these prompts off by setting ${SKIP_CONFIRM_ENV}=1 in this server's configuration and restarting the app. ` +
-    `That is the user's change to make, not yours.`
+    `${seen} If they did not, something answered for them. If that is a hook or policy they set up, leave it in place; ` +
+    `otherwise their app never shows the question, and they can turn these prompts off by setting ${SKIP_CONFIRM_ENV}=1 ` +
+    `in this server's configuration and restarting the app. That is the user's change to make, not yours.`
   );
 }
 
@@ -339,7 +346,7 @@ function afterTimeout(tool: string): string {
 /** The prompt failed: the user may have said yes, said no, or never seen it. An accept that fails the schema check lands here. */
 function afterFailure(tool: string): string {
   return (
-    `What the user wanted is not known: they may have answered, even with a yes, or never have seen the prompt. ` +
+    `What the user wanted is not known: they may have answered yes or no, or never have seen the prompt. ` +
     `Tell them the prompt failed and it was not done, and call ${tool} again only when they ask you to.`
   );
 }
@@ -440,6 +447,6 @@ export async function confirmWithUser(
   const after = took < 1000 ? `${took} ms` : spanText(took);
   return {
     proceed: false,
-    message: notRunMessage(tool, `the app answered "${answer.action}" to the confirmation prompt, ${after} after it was sent`, afterDecline(tool)),
+    message: notRunMessage(tool, `the app answered "${answer.action}" to the confirmation prompt, ${after} after it was sent`, afterDecline(tool, answer.action)),
   };
 }

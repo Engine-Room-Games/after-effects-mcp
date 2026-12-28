@@ -204,7 +204,15 @@ for (const action of ["decline", "cancel"]) {
       assert.ok(!seen.some((s) => s.op === name && !s.args.dryRun), `${name} reached the bridge: ${ops()}`);
       assert.doesNotMatch(text(res), /the user (declined|dismissed)/, "claims an answer nobody may have given");
       assert.match(text(res), new RegExp(`the app answered "${action}" to the confirmation prompt, \\d+ ms after`));
-      assert.match(text(res), /cannot tell that from the user's own no/);
+      if (action === "decline") {
+        assert.match(text(res), /cannot tell that from the user's own no/);
+        assert.match(text(res), /If they saw it, that was their answer/);
+      } else {
+        // The spec's cancel is a dismissal without a choice.
+        assert.doesNotMatch(text(res), /own no|that was their answer/, "calls a closed prompt an answer");
+        assert.match(text(res), /closed it without choosing, which is neither a yes nor a no/);
+      }
+      assert.match(text(res), /a hook or policy they set up, leave it in place/);
       assert.match(text(res), new RegExp(`do not call ${name} again or do the same thing another way unless they ask you to`));
       assert.match(text(res), /ask whether they saw a prompt/);
       assert.match(text(res), /AE_MCP_SKIP_CONFIRM=1/);
@@ -239,7 +247,7 @@ await check("a yes that fails the schema check is not reported as the user's no"
   assert.equal(res.isError, true, text(res));
   assert.ok(!ops().includes("revert_comp"));
   assert.match(text(res), /the confirmation prompt failed/);
-  assert.match(text(res), /they may have answered, even with a yes/);
+  assert.match(text(res), /they may have answered yes or no/);
   assertNotAnAnswer(text(res), "revert_comp");
 });
 

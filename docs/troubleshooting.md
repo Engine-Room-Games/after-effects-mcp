@@ -64,7 +64,11 @@ you can turn the question off: set `AE_MCP_SKIP_CONFIRM` to `1` in the server's
 environment, in the same place as the setting above, and restart the app. In
 the Claude Desktop extension it's the *Don't ask before deleting comps* checkbox.
 From then on those three run without this extra question, so leave it alone in
-an app where the question does appear. Each is still an undo step in After Effects.
+an app where the question does appear. Deleting a comp
+and purging footage can still be undone with Edit > Undo. Reverting a comp may
+not be: it can be spread over several undo steps, so don't count on Cmd/Ctrl+Z.
+Ask your assistant to save the comp's current state when it reverts, and go back
+by reverting to that.
 
 ## The issue notebook
 

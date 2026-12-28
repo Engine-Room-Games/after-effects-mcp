@@ -585,7 +585,9 @@ and an SDK client with and without the capability.
   under the SDK, no callback set: `{"action":"decline"}` 2 ms after the
   request, nothing shown. A host may send `cancel` for the same reason. So the
   refusal reports the action and the time it took, says the two cases cannot be
-  told apart, and sends the agent to ask the user (`afterDecline`). A timeout
+  told apart, and sends the agent to ask the user (`afterDecline`). The
+  spec's `cancel` is a dismissal without a choice, so its text never calls it
+  the user's answer. A timeout
   and a failed prompt get their own advice (`afterTimeout`, `afterFailure`): the
   user may be away, or may have accepted with content that failed the schema
   check, so neither is called an answer and neither offers the switch below. All
