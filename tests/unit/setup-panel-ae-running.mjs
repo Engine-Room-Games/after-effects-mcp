@@ -37,7 +37,7 @@ const { afterEffectsProcess, afterEffectsFromPgrep, afterEffectsFromTasklist, is
   dist("setup", "platform.js")
 );
 const { checkSetup } = await import(dist("setup", "check.js"));
-const { installedPanelDir } = await import(dist("setup", "paths.js"));
+const { installedPanelDir, isWsModuleDir, wsModuleDir, copyRecursive } = await import(dist("setup", "paths.js"));
 const { buildNextSteps } = await import(dist("setup", "check.js"));
 const { assessPanel, unknownOpMessage, panelDrivenBatchMessage } = await import(dist("setup", "panelVersion.js"));
 const { BridgeUnreachableError } = await import(dist("util", "errors.js"));
@@ -449,6 +449,63 @@ await check("check_setup: an unknown process check is not 'not running', and nex
     assert.match(c.detail, /^could not tell/);
     assert.match(c.fix, /afterEffectsClosed:true/);
     assert.ok(report.nextSteps.some((s) => /afterEffectsClosed:true/.test(s)), report.nextSteps.join(" | "));
+  } finally { restoreEnv(); }
+});
+
+// ------------------------- a symlinked dev install whose `ws` was pruned
+//
+// The link tracks the panel's own files, but `ws` is copied in beside them and
+// `npm install` / `npm update` in a workspaces checkout prunes it again. Until
+// 2026-12-02 every path answered "left alone / nothing to do" for a link whose
+// panel could not start.
+
+await check("symlinked dev install: pruned `ws` is re-vendored, the link kept, restart asked", async () => {
+  try {
+    fakeHome("symlink-revendor");
+    const src = path.join(tmp, "dev-panel");
+    for (const rel of ["CSXS/manifest.xml", "client/main.js", "jsx/bundle.jsx"]) {
+      fs.mkdirSync(path.dirname(path.join(src, rel)), { recursive: true });
+      fs.writeFileSync(path.join(src, rel), "// stand-in\n");
+    }
+    fs.mkdirSync(path.dirname(installedPanelDir()), { recursive: true });
+    fs.symlinkSync(src, installedPanelDir(), "dir");
+    const ws = wsModuleDir();
+    assert.ok(ws, "wsModuleDir() found no `ws` to vendor");
+    const devWs = path.join(src, "node_modules", "ws");
+    fs.mkdirSync(path.dirname(devWs), { recursive: true });
+    copyRecursive(ws, devWs);
+    const closed = () => ({ source: src, prefs: prefs([CLOSED]).calls, enableDebugMode: false });
+
+    // While the copy is usable, "left alone" is the honest answer.
+    const intact = await installPanel(closed());
+    assert.equal(intact.ok, true);
+    assert.equal(intact.changed, false);
+    assert.deepEqual(intact.actions, []);
+    assert.equal(intact.restartAfterEffects, false);
+    assert.ok(intact.notes.some((n) => /Left the existing symlinked panel alone/.test(n)), JSON.stringify(intact.notes));
+
+    // Pruned, as `npm install` leaves it: a directory that exists and holds nothing of `ws`.
+    fs.rmSync(devWs, { recursive: true, force: true });
+    fs.mkdirSync(devWs, { recursive: true });
+    const before = fs.lstatSync(installedPanelDir());
+    const fixed = await installPanel(closed());
+    assert.equal(fixed.ok, true);
+    assert.equal(fixed.changed, true);
+    assert.equal(fixed.restartAfterEffects, true);
+    assert.ok(fixed.actions.some((a) => /Re-vendored the `ws` module/.test(a)), JSON.stringify(fixed.actions));
+    assert.ok(fixed.notes.some((n) => /Only the vendored `ws` was written/.test(n)), JSON.stringify(fixed.notes));
+    assert.equal(isWsModuleDir(devWs), true, "the re-vendored copy is not a usable `ws`");
+    assert.ok(fs.lstatSync(installedPanelDir()).isSymbolicLink(), "the symlink was replaced by a copy");
+    assert.equal(fs.lstatSync(installedPanelDir()).ino, before.ino, "the link itself was recreated");
+    for (const rel of ["CSXS/manifest.xml", "client/main.js", "jsx/bundle.jsx"]) {
+      assert.equal(fs.readFileSync(path.join(src, rel), "utf8"), "// stand-in\n", `${rel} was rewritten`);
+    }
+
+    // And the next run is a no-op again.
+    const again = await installPanel(closed());
+    assert.equal(again.changed, false);
+    assert.deepEqual(again.actions, []);
+    assert.equal(again.restartAfterEffects, false);
   } finally { restoreEnv(); }
 });
 
