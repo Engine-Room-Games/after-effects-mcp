@@ -31,7 +31,11 @@
  * 2. **No answer is not a yes.** Decline, cancel, no answer within
  *    `confirmTimeoutMs()`, a failed prompt and the tool call itself being
  *    cancelled all return an error that says the tool was not run and nothing
- *    was changed.
+ *    was changed. The error does not claim to know who answered: some hosts
+ *    advertise elicitation and then answer "decline" or "cancel" by themselves
+ *    without showing anything (issue #313), and the protocol gives a server no
+ *    way to tell that from a person's no. So it stays a refusal, and the way
+ *    out is one only the person can take: `AE_MCP_SKIP_CONFIRM`.
  * 3. **This session's order is kept; no other session waits on a person.**
  *    `server.ts` takes only the session's own place in line
  *    (`SessionLine.reserve`) before the prompt, and the front desk's lock
@@ -51,6 +55,7 @@ import { MAX_BATCH_DEPTH } from "./policy.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { ElicitRequestFormParams, ElicitResult, ClientCapabilities } from "@modelcontextprotocol/sdk/types.js";
 import { queueWaitMs } from "../bridge/writeQueue.js";
+import { logger } from "../util/logger.js";
 
 /** The tools that ask. Exported for tests and the docs; nothing else reads it. */
 export const CONFIRMED_OPS: ReadonlySet<string> = new Set(["delete_comp", "purge_unused_footage", "revert_comp"]);
@@ -62,6 +67,26 @@ export const CONFIRMED_OPS: ReadonlySet<string> = new Set(["delete_comp", "purge
  */
 export function mayAsk(name: string): boolean {
   return CONFIRMED_OPS.has(name) || name === "run_batch";
+}
+
+/** The user's own switch: never ask, as on a client without elicitation (issue #313). */
+export const SKIP_CONFIRM_ENV = "AE_MCP_SKIP_CONFIRM";
+
+/**
+ * True when the user turned the prompts off. Only a plain yes counts. This is
+ * the opposite of `parseSwitch` (tools/policy.ts), where an unrecognised value
+ * is on: those switches take capability away, so on is their safe side, and
+ * this one takes a protection away, so off is. An unexpanded `.mcpb`
+ * placeholder is off for the same reason.
+ */
+export function skipConfirm(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env[SKIP_CONFIRM_ENV];
+  const v = (raw ?? "").trim().toLowerCase();
+  if (v === "1" || v === "true" || v === "yes" || v === "on") return true;
+  if (v !== "" && v !== "0" && v !== "false" && v !== "no" && v !== "off") {
+    logger.warn(`${SKIP_CONFIRM_ENV}=${raw} is not one of 1/0, true/false, yes/no, on/off; still asking before destructive calls.`);
+  }
+  return false;
 }
 
 export type BatchStep = { path: string; op: string; args: Record<string, unknown> };
@@ -280,6 +305,23 @@ export function notRunMessage(
 }
 
 /**
+ * What to do after a prompt that did not end in a yes. The answer is all the
+ * server has: a host with no prompt to show may answer "decline" or "cancel"
+ * itself (the Claude Agent SDK does, documented, when its host sets no
+ * `onElicitation`; measured at 2 ms). Speed is reported and never acted on — an
+ * instant "decline" can also be a hook or policy the user set up to say no.
+ */
+function afterNoYes(tool: string): string {
+  return (
+    `Some apps never show this prompt and answer it themselves or let it fail, and the server cannot tell that from the user's own no. ` +
+    `Do not call ${tool} again or do the same thing another way; ask the user whether they saw a prompt. ` +
+    `If they did, that was their answer. If they did not, tell them it was not done because their app never showed them the question, ` +
+    `and that they can turn these prompts off by setting ${SKIP_CONFIRM_ENV}=1 in this server's configuration and restarting the app. ` +
+    `That is the user's change to make, not yours.`
+  );
+}
+
+/**
  * An error's message without the SDK's prefix repeated: an McpError the
  * client raised arrives wrapped again ("MCP error -32603: MCP error -32603: …").
  */
@@ -343,6 +385,7 @@ export async function confirmWithUser(
   const expiry = new AbortController();
   const timer = setTimeout(() => expiry.abort(), timeoutMs);
   timer.unref?.();
+  const askedAt = Date.now();
   const both = signal ? AbortSignal.any([signal, expiry.signal]) : expiry.signal;
   try {
     answer = await elicit({ mode: "form", message: prompt.message, requestedSchema: prompt.requestedSchema }, both, timeoutMs);
@@ -351,7 +394,7 @@ export async function confirmWithUser(
     if (expiry.signal.aborted) {
       return {
         proceed: false,
-        message: notRunMessage(tool, `nobody answered the confirmation prompt within ${spanText(timeoutMs)}`),
+        message: notRunMessage(tool, `nobody answered the confirmation prompt within ${spanText(timeoutMs)}`, afterNoYes(tool)),
       };
     }
     if (cannotElicit(e)) {
@@ -361,7 +404,7 @@ export async function confirmWithUser(
       log(`${tool}: the client advertised elicitation but does not implement it (${errorText(e)}); running without a prompt.`);
       return { proceed: true, args };
     }
-    return { proceed: false, message: notRunMessage(tool, `the confirmation prompt failed (${errorText(e)})`) };
+    return { proceed: false, message: notRunMessage(tool, `the confirmation prompt failed (${errorText(e)})`, afterNoYes(tool)) };
   } finally {
     clearTimeout(timer);
   }
@@ -369,6 +412,11 @@ export async function confirmWithUser(
     const content = (answer.content ?? {}) as Record<string, unknown>;
     return { proceed: true, args: prompt.apply ? prompt.apply(args, content) : args };
   }
-  if (answer.action === "decline") return { proceed: false, message: notRunMessage(tool, "the user declined it in the confirmation prompt") };
-  return { proceed: false, message: notRunMessage(tool, "the user dismissed the confirmation prompt without answering") };
+  // The client's word, not the user's: see `afterNoYes`.
+  const took = Date.now() - askedAt;
+  const after = took < 1000 ? `${took} ms` : spanText(took);
+  return {
+    proceed: false,
+    message: notRunMessage(tool, `the app answered "${answer.action}" to the confirmation prompt, ${after} after it was sent`, afterNoYes(tool)),
+  };
 }

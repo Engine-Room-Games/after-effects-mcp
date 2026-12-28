@@ -52,6 +52,20 @@ shows the form for each app (VS Code, Codex, Claude Code and the rest). In an
 In Codex it's `AE_MCP_OP_TIMEOUT_MS = "600000"` under `[mcp_servers.after-effects.env]`;
 in Claude Code, re-add the server with `--env AE_MCP_OP_TIMEOUT_MS=600000`.
 
+## Deleting a comp is always declined
+
+Deleting a comp, purging unused footage and reverting a comp ask you first, in
+apps that say they can show the question. Some apps say so and then answer "no"
+themselves without showing you anything, so the request is refused every time.
+The tools can't tell that from you saying no, so they never go ahead on their own.
+
+If you never see the question, first try updating the app. If that doesn't help,
+you can turn the question off: set `AE_MCP_SKIP_CONFIRM` to `1` in the server's
+environment, in the same place as the setting above, and restart the app. In
+the Claude Desktop extension it's the *Don't ask before deleting comps* checkbox.
+From then on those three run without this extra question, so leave it alone in
+an app where the question does appear. Each is still an undo step in After Effects.
+
 ## The issue notebook
 
 These tools have rough edges. When your assistant hits one and works out a way

@@ -146,6 +146,8 @@ const manifest = {
       env: {
         AE_MCP_READ_ONLY: "${user_config.read_only}",
         AE_MCP_DISABLE_RUN_JSX: "${user_config.disable_run_jsx}",
+        // Read by `skipConfirm` (tools/confirm.ts): anything but a plain yes is off.
+        AE_MCP_SKIP_CONFIRM: "${user_config.skip_confirm}",
       },
     },
   },
@@ -165,6 +167,15 @@ const manifest = {
       description:
         "Remove the tool that runs scripts Claude writes inside After Effects. Everything else keeps working, " +
         "rendering included; only jobs no other tool covers, like replacing or relinking footage, become impossible.",
+      default: false,
+      required: false,
+    },
+    skip_confirm: {
+      type: "boolean",
+      title: "Don't ask before deleting comps",
+      description:
+        "Skip this extension's own question before deleting a comp, purging unused footage or reverting a comp. " +
+        "Only turn this on if those are always refused without a question ever appearing.",
       default: false,
       required: false,
     },

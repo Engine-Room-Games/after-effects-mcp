@@ -178,10 +178,15 @@ put the question to the person before anything changes — `revert_comp` also
 offers to save the current state first. A `run_batch` containing any of them
 asks once for the whole batch before any of it runs. A declined, dismissed or unanswered
 prompt comes back as an error saying the tool **was not run** and nothing was
-changed: that is the user's answer, not a failure to work around. Tell them it
-was not done and do not call it again unless they ask. Writes you issue while
-the prompt is open wait behind it, so they still land in the order you issued
-them. On other clients nothing is asked and the calls run as before.
+changed. Do not call it again or do the same thing another way. Do not report
+that the user refused, either: some apps answer the prompt themselves without
+showing it, and the error cannot tell you which happened. Ask the user whether
+they saw a prompt. If they did, that was their answer. If not, say their app
+never showed it; they can delete a comp by hand in the Project panel, or turn
+the prompts off with `AE_MCP_SKIP_CONFIRM=1` in the server's configuration —
+their change to make, not yours. Writes you issue while the prompt is open wait
+behind it, so they still land in the order you issued them. With the prompts
+off, and on other clients, nothing is asked and the calls run at once.
 
 ## Screenshots are a diagnostic, not a feedback loop
 

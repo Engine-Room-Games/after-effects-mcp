@@ -227,7 +227,7 @@ Afterwards, run `/absorb-release` in your project folder (other apps list it as 
 ## Safety and privacy
 
 - **Only your own computer can talk to After Effects.** The panel listens on `127.0.0.1` — your machine, never your network — and every request must carry a secret key the panel makes fresh each time After Effects starts. Without it, nothing runs.
-- **Changes are ordinary undo steps.** Cmd/Ctrl+Z works on what your assistant did, just like on your own edits. In apps that support it, deleting a comp, purging unused footage or reverting a comp asks you first.
+- **Changes are ordinary undo steps.** Cmd/Ctrl+Z works on what your assistant did, just like on your own edits. In apps that support it, deleting a comp, purging unused footage or reverting a comp asks you first. If your app refuses those without ever showing you a question, see [Troubleshooting](https://github.com/Engine-Room-Games/after-effects-mcp/blob/main/docs/troubleshooting.md#deleting-a-comp-is-always-declined).
 - **What your assistant sees goes to the AI model you use** — layer names, text, keyframes, file paths in your project, and screenshots of your comps. If a project is confidential, treat a session with it like pasting it into a chat.
 
 Two optional switches limit what it can do. Both are off unless you turn them on.

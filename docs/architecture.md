@@ -577,6 +577,23 @@ and an SDK client with and without the capability.
   `isError` with "was not run … Nothing in the After Effects project was
   changed". Not routed through `fail()`: it is the person's answer, and no
   journal entry applies to it.
+- **A "decline" is the client's word, not proof of a person's (issue #313).**
+  The spec defines `decline` as the user explicitly saying no, but the Claude
+  Agent SDK documents that with no `onElicitation` callback "unhandled
+  elicitation requests are declined automatically", and Claude Code
+  advertises `elicitation.form` all the same. Measured with Claude Code 2.1.358
+  under the SDK, no callback set: `{"action":"decline"}` 2 ms after the
+  request, nothing shown. A host may send `cancel` for the same reason. So the
+  refusal reports the action and the time it took, says the two cases cannot be
+  told apart, and sends the agent to ask the user (`afterNoYes`). It never runs
+  the op on that basis, however fast the answer: an instant decline can also be
+  a hook or policy the user set up to say no. Nor is there a `confirmed: true`
+  argument, which the agent could pass itself.
+- **`AE_MCP_SKIP_CONFIRM` is the way out, and only the user can take it.** With
+  it on, the three run as on a client without elicitation. It is read once at
+  startup by `skipConfirm`, which counts only `1`/`true`/`yes`/`on`: the tool
+  switches read an unrecognised value as on because on is their safe side, and
+  here off is. The `.mcpb` exposes it as a checkbox.
 - **The lease is taken in two halves, and that is the choice.** Before the
   prompt the call takes only this session's own place in line
   (`SessionLine.reserve` — the per-session `WriteQueue`); after the answer it

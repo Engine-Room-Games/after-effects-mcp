@@ -68,6 +68,17 @@ only quitting and reopening After Effects will.
   `eval`, an alias of `app`, or the script's own `app.project.save()` — the
   result carries `projectSaved` and a `projectSavedNote`, and an error carries
   the same note. File > Revert now goes back to that state.
+- **A "declined" confirmation may never have been shown; ask the user whether
+  they saw it.** Some apps, the Claude desktop app's Code tab among those
+  reported, answered the prompt on `delete_comp`, `purge_unused_footage` and
+  `revert_comp` themselves without showing it, and the error said the user had
+  declined. It now says what the app answered and how fast, and that the two
+  cannot be told apart. The call is still refused. A user whose app never shows
+  the prompt can set `AE_MCP_SKIP_CONFIRM=1` in the server's configuration and
+  restart the app; the three then run without asking, so it is theirs to
+  decide. The default still asks (issue #313).
+  supersedes: delete_comp does not work in the Claude desktop app
+  supersedes: use run_jsx with comp.remove() because delete_comp is always declined
 
 ## 0.6.1
 

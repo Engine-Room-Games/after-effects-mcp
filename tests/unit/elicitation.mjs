@@ -15,7 +15,10 @@
 // - this session's later writes wait behind a pending confirmation (order is
 //   kept); reads do not; the prompt gives up before a queued write would;
 // - a timeout is a refusal, and only a client answering "method not found"
-//   falls back to today's behaviour — never on the client's message text.
+//   falls back to today's behaviour — never on the client's message text;
+// - a decline or cancel is reported as the client's answer, not as the user's,
+//   since some hosts send one without showing anything (issue #313), and
+//   AE_MCP_SKIP_CONFIRM, the user's way out of that, turns on only on a plain yes.
 //
 //   node tests/unit/elicitation.mjs
 
@@ -32,6 +35,7 @@ import { WebSocketServer } from "ws";
 // folder; never the real one.
 process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), "ae-mcp-elicit-"));
 process.env.USERPROFILE = process.env.HOME;
+delete process.env.AE_MCP_SKIP_CONFIRM; // a developer's own switch must not decide these checks
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const dist = (...p) => pathToFileURL(path.join(root, "packages", "mcp-server", "dist", ...p)).href;
@@ -92,7 +96,7 @@ process.env.AE_MCP_PORT = String(port);
 
 const { createServer } = await import(dist("server.js"));
 const { WriteQueue } = await import(dist("bridge", "writeQueue.js"));
-const { confirmWithUser, notRunMessage, cannotElicit, confirmTimeoutMs, CONFIRMED_OPS } = await import(dist("tools", "confirm.js"));
+const { confirmWithUser, notRunMessage, cannotElicit, confirmTimeoutMs, skipConfirm, CONFIRMED_OPS } = await import(dist("tools", "confirm.js"));
 const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
 const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
 const { ElicitRequestSchema, McpError, ErrorCode } = await import("@modelcontextprotocol/sdk/types.js");
@@ -183,6 +187,59 @@ for (const action of ["decline", "cancel"]) {
     assert.ok(!ops().includes("delete_comp"), `delete_comp reached the bridge: ${ops()}`);
   });
 }
+
+for (const action of ["decline", "cancel"]) {
+  await check(`${action}: the refusal does not claim to know the user answered (#313)`, async () => {
+    for (const [name, args] of [
+      ["delete_comp", { compId: 10 }],
+      ["purge_unused_footage", {}],
+      ["revert_comp", { checkpointId: 50 }],
+      ["run_batch", { ops: [{ op: "delete_comp", args: { compId: 10 } }] }],
+    ]) {
+      seen.length = 0;
+      reply = { action };
+      const res = await asked.client.callTool({ name, arguments: args });
+      assert.equal(res.isError, true);
+      assert.ok(!seen.some((s) => s.op === name && !s.args.dryRun), `${name} reached the bridge: ${ops()}`);
+      assert.doesNotMatch(text(res), /the user (declined|dismissed)/, "claims an answer nobody may have given");
+      assert.match(text(res), new RegExp(`the app answered "${action}" to the confirmation prompt, \\d+ ms after`));
+      assert.match(text(res), /cannot tell that from the user's own no/);
+      assert.match(text(res), new RegExp(`Do not call ${name} again or do the same thing another way`));
+      assert.match(text(res), /ask the user whether they saw a prompt/);
+      assert.match(text(res), /AE_MCP_SKIP_CONFIRM=1/);
+    }
+  });
+}
+
+await check("AE_MCP_SKIP_CONFIRM: nothing is asked or pre-read, even on a client that would decline", async () => {
+  process.env.AE_MCP_SKIP_CONFIRM = "1";
+  const off = await connect({ elicitation: {} }, () => { prompts.push("asked"); return { action: "decline" }; });
+  delete process.env.AE_MCP_SKIP_CONFIRM;
+  seen.length = 0;
+  prompts.length = 0;
+  for (const [name, args] of [["delete_comp", { compId: 10 }], ["purge_unused_footage", {}], ["revert_comp", { checkpointId: 50 }]]) {
+    const res = await off.client.callTool({ name, arguments: args });
+    assert.equal(res.isError, undefined, text(res));
+  }
+  assert.equal(prompts.length, 0);
+  assert.deepEqual(ops(), ["delete_comp", "purge_unused_footage", "revert_comp"]);
+  await off.client.close();
+});
+
+await check("AE_MCP_SKIP_CONFIRM: only a plain yes turns the prompts off", async () => {
+  for (const v of ["1", "true", " YES ", "on"]) assert.equal(skipConfirm({ AE_MCP_SKIP_CONFIRM: v }), true, v);
+  for (const v of [undefined, "", "0", "false", "no", "off", "enabled", "2", "${user_config.skip_confirm}"]) {
+    assert.equal(skipConfirm({ AE_MCP_SKIP_CONFIRM: v }), false, String(v));
+  }
+  process.env.AE_MCP_SKIP_CONFIRM = "enabled";
+  const still = await connect({ elicitation: {} }, () => ({ action: "decline" }));
+  delete process.env.AE_MCP_SKIP_CONFIRM;
+  seen.length = 0;
+  const res = await still.client.callTool({ name: "delete_comp", arguments: { compId: 10 } });
+  assert.equal(res.isError, true, "an unrecognised value dropped the prompt");
+  assert.deepEqual(ops(), ["get_comp"]);
+  await still.client.close();
+});
 
 await check("purge: the prompt counts and names what would go; decline removes nothing", async () => {
   seen.length = 0;

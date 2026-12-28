@@ -50,7 +50,7 @@ import { AeError, BridgeResetError, BridgeTimeoutError, BridgeUnreachableError, 
 import { resolveRunJsxSource, type ResolvedRunJsxArgs, type RunJsxArgs } from "./tools/runJsxSource.js";
 import { runJsxViaServer } from "./tools/runJsxAssembly.js";
 import { toolAnnotations } from "./tools/annotations.js";
-import { mayAsk, buildPrompt, confirmTimeoutMs, clientCanElicit, confirmWithUser, notRunMessage, preReadFailureMessage, type ConfirmOutcome, type ConfirmPrompt } from "./tools/confirm.js";
+import { mayAsk, buildPrompt, confirmTimeoutMs, clientCanElicit, confirmWithUser, notRunMessage, preReadFailureMessage, skipConfirm, SKIP_CONFIRM_ENV, type ConfirmOutcome, type ConfirmPrompt } from "./tools/confirm.js";
 import {
   disabledOps,
   disabledToolMessage,
@@ -209,6 +209,9 @@ export function createServer(opts: CreateServerOptions = {}) {
   // list_changed notification, and nothing about these switches is dynamic.
   const policy = opts.policy ?? policyFromEnv();
   const confirm = opts.confirmWithUser ?? confirmWithUser;
+  // The user's own switch, for an app that never shows the prompt (issue #313).
+  const askFirst = !skipConfirm();
+  if (!askFirst) logger.info(`${SKIP_CONFIRM_ENV} is on: destructive calls run without a confirmation prompt.`);
   const disabled = disabledOps(policy);
   logPolicy(policy);
 
@@ -935,13 +938,14 @@ export function createServer(opts: CreateServerOptions = {}) {
       ? (message: string) => progress.send({ progress: ++progressStep, message }, `queue-wait progress for ${name}`)
       : undefined;
     // Ask the person first, for the few tools that throw work away, when — and
-    // only when — the client can show a prompt (issue #245; tools/confirm.ts).
+    // only when — the client says it can show a prompt (issue #245;
+    // tools/confirm.ts) and the user has not turned the prompts off (#313).
     // Only this session's own place in line is held while they decide
     // (`reserve`): its later writes queue behind the confirmation, so they
     // cannot land before it, and no other session waits on a dialog. The
     // front desk's lock is taken after the answer (`withDesk`).
     let lease: WriteLease | null = null;
-    if (mayAsk(name) && clientCanElicit(server.getClientCapabilities())) {
+    if (askFirst && mayAsk(name) && clientCanElicit(server.getClientCapabilities())) {
       let reserved: WriteLease;
       let reservedAt = 0;
       try {
