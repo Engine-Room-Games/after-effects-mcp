@@ -114,15 +114,53 @@ export function confirmedBatchSteps(ops: unknown): BatchStep[] {
 }
 
 /** The comps and checkpoints a batch's steps can be named from, as the project is now. */
-type Names = { comps: Map<unknown, unknown>; checkpoints: Map<unknown, Record<string, unknown>> };
+type Names = { comps: Comps; checkpoints: Map<unknown, Record<string, unknown>> };
+
+/** Every comp in the project by id, as `list_comps` summarises it. */
+type Comps = Map<unknown, Record<string, unknown>>;
+
+async function readComps(read: ReadOp): Promise<Comps> {
+  const list = await read("list_comps", { include: ["size", "timing", "counts"] });
+  return new Map((Array.isArray(list) ? (list as Record<string, unknown>[]) : []).map((c) => [c.id, c]));
+}
+
+/** A comp by name, and, only when another comp has the same name, by what tells them apart. */
+function compText(comp: Record<string, unknown>, comps: Comps): string {
+  const same = [...comps.values()].filter((c) => c.name === comp.name && c.id !== comp.id).length;
+  if (same === 0) return `the comp ${quoted(comp.name)}`;
+  const facts = [`id ${String(comp.id)}`];
+  if (comp.width !== undefined) facts.push(`${String(comp.width)}x${String(comp.height)}`);
+  if (typeof comp.duration === "number") facts.push(`${Math.round(comp.duration * 100) / 100} s`);
+  if (comp.numLayers !== undefined) facts.push(`${String(comp.numLayers)} layer${comp.numLayers === 1 ? "" : "s"}`);
+  return `the comp ${quoted(comp.name)} (one of ${same + 1} with that name: ${facts.join(", ")})`;
+}
+
+/** True when `revert_comp` will refuse until `compId` confirms a comp renamed since its checkpoint (checkpoint.jsx). */
+function needsCompId(args: Record<string, unknown>, cp: Record<string, unknown>, nameNow: unknown): boolean {
+  return args.compId === undefined && nameNow !== undefined && cp.compName !== undefined && nameNow !== cp.compName;
+}
 
 function describeStep(s: BatchStep, names: Names): string {
-  const comp = (id: unknown) => (names.comps.has(id) ? `the comp ${quoted(names.comps.get(id))}` : `comp ${String(id)}, which is not in the project now`);
-  if (s.op === "delete_comp") return `delete ${comp(s.args.compId)}${s.args.force === true ? " and the precomp layers that use it" : ""}`;
+  const comp = (id: unknown) => {
+    const c = names.comps.get(id);
+    return c ? compText(c, names.comps) : `comp ${String(id)}, which is not in the project now`;
+  };
+  if (s.op === "delete_comp") {
+    const also = [s.args.force === true ? "the precomp layers that use it" : "", s.args.purgeUnusedSolids === true ? "the solids only it used" : ""];
+    return `delete ${[comp(s.args.compId), ...also.filter(Boolean)].join(" and ")}`;
+  }
   if (s.op === "revert_comp") {
     const cp = names.checkpoints.get(s.args.checkpointId);
     if (!cp) return `revert a comp to checkpoint ${String(s.args.checkpointId)}, which is not in the project now`;
-    return `revert ${comp(s.args.compId ?? cp.compId)} to ${checkpointText(cp)}${s.args.keepCheckpoint === false ? ", then delete that checkpoint" : ""}`;
+    const id = s.args.compId ?? cp.compId;
+    return (
+      `revert ${comp(id)} to ${checkpointText(cp)}` +
+      (s.args.saveCurrent === true ? ", saving its current state first" : "") +
+      (s.args.keepCheckpoint === false ? ", then delete that checkpoint" : "") +
+      (needsCompId(s.args, cp, names.comps.get(id)?.name)
+        ? ` (this step will fail without compId, because the comp was called ${quoted(cp.compName)} at the checkpoint)`
+        : "")
+    );
   }
   if (s.args.dryRun === true) return "list unused footage (a dry run, removes nothing)";
   return `remove whatever ${s.args.solidsOnly === false ? "footage items" : "solids"} are unused when it runs`;
@@ -251,8 +289,7 @@ async function question(name: string, args: Record<string, unknown>, read: ReadO
     const names: Names = { comps: new Map(), checkpoints: new Map() };
     const reverts = steps.some((s) => s.op === "revert_comp");
     if (reverts || steps.some((s) => s.op === "delete_comp")) {
-      const comps = await read("list_comps", { include: [] });
-      for (const c of (Array.isArray(comps) ? comps : []) as { id?: unknown; name?: unknown }[]) names.comps.set(c.id, c.name);
+      names.comps = await readComps(read);
     }
     if (reverts) {
       const listed = (await read("list_checkpoints", {})) as { checkpoints?: Record<string, unknown>[] } | null;
@@ -271,8 +308,8 @@ async function question(name: string, args: Record<string, unknown>, read: ReadO
     };
   }
   if (name === "delete_comp") {
-    const comp = (await read("get_comp", { compId: args.compId })) as { name?: unknown } | null;
-    const label = comp && comp.name !== undefined ? `the comp ${quoted(comp.name)}` : `comp ${String(args.compId)}`;
+    const comp = (await read("get_comp", { compId: args.compId })) as Record<string, unknown> | null;
+    const label = comp && comp.name !== undefined ? compText(comp, await readComps(read)) : `comp ${String(args.compId)}`;
     let message = `Delete ${label}?`;
     if (args.force === true) message += " Any precomp layers that use it in other comps are deleted with it.";
     if (args.purgeUnusedSolids === true) message += " Solids only this comp used are removed too.";
@@ -325,14 +362,26 @@ async function question(name: string, args: Record<string, unknown>, read: ReadO
     // The comp that will be overwritten, by the name it has now. The record's
     // own name is what it was called when the checkpoint was taken, and with a
     // `compId` the tool goes ahead on a comp renamed since.
-    if (args.compId === undefined && cp.originMissing === true) return null; // the tool's refusal says what to do
-    const target = (await read("get_comp", { compId: args.compId ?? cp.compId })) as { name?: unknown } | null;
+    // The tool refuses both of these, and its refusal says what to do.
+    if (cp.unreadable === true || (args.compId === undefined && cp.originMissing === true)) return null;
+    const target = (await read("get_comp", { compId: args.compId ?? cp.compId })) as Record<string, unknown> | null;
     const now = target?.name !== undefined ? target.name : cp.compName;
+    if (needsCompId(args, cp, now)) {
+      // Refused by the tool too, saying to pass compId: a yes here would be
+      // wasted. Unless the old name comes back first, when it would run unasked.
+      const verify = async (read: ReadOp): Promise<string | null> => {
+        const again = await question(name, args, read);
+        return again && again.ask !== false
+          ? "the comp was renamed while this waited, and the user was never asked. Call it again to ask them"
+          : null;
+      };
+      return { ask: false, message: "", requestedSchema: NO_FIELDS, verify };
+    }
     const renamed = cp.compName !== undefined && now !== cp.compName ? ` The checkpoint was taken when the comp was called ${quoted(cp.compName)}.` : "";
     const spent = args.keepCheckpoint === false ? " The checkpoint itself is deleted afterwards." : "";
     return {
       message:
-        `Revert ${now !== undefined ? `the comp ${quoted(now)}` : "this comp"} to ${checkpointText(cp)}?${renamed} ` +
+        `Revert ${target?.name !== undefined ? compText(target, await readComps(read)) : "this comp"} to ${checkpointText(cp)}?${renamed} ` +
         `Every layer in it is replaced by the checkpoint's; changes made since are lost unless saved first.${spent}`,
       requestedSchema: {
         type: "object",

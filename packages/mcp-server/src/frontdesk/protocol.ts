@@ -73,7 +73,8 @@ export type WireError =
   | { kind: "unreachable"; message: string; port: number }
   | { kind: "reset"; message: string; port: number; op?: string }
   | { kind: "auth"; message: string; port: number; sentToken: boolean }
-  | { kind: "ae"; message: string; stack?: string; line?: number; code?: string; source?: AeSourceInfo }
+  /** `unreadable` is absent from an older server, which reads as before: an answer. */
+  | { kind: "ae"; message: string; stack?: string; line?: number; code?: string; source?: AeSourceInfo; unreadable?: true }
   /** Refused unsent: After Effects is still on a call that timed out (the leader's busy guard). */
   | { kind: "ae-busy"; message: string; op: string; stuck: AeBusyError["stuck"]; evidence: AeBusyError["evidence"] }
   | { kind: "queue-wait"; op: string; waitedMs: number; behind: string; behindSession?: string }
@@ -97,7 +98,7 @@ export function toWire(e: unknown): WireError {
   if (e instanceof BridgeUnreachableError) return { kind: "unreachable", message: e.message, port: e.port };
   if (e instanceof BridgeResetError) return { kind: "reset", message: e.message, port: e.port, op: e.op };
   if (e instanceof BridgeAuthError) return { kind: "auth", message: e.message, port: e.port, sentToken: e.sentToken };
-  if (e instanceof AeError) return { kind: "ae", message: e.message, stack: e.stack_, line: e.line, code: e.code, source: e.source };
+  if (e instanceof AeError) return { kind: "ae", message: e.message, stack: e.stack_, line: e.line, code: e.code, source: e.source, ...(e.unreadable ? { unreadable: true as const } : {}) };
   // Before the queue waits it extends, so a follower gets the same class and words.
   if (e instanceof AeBusyError) return { kind: "ae-busy", message: e.message, op: e.op, stuck: e.stuck, evidence: e.evidence };
   if (e instanceof DeskWaitError) return { kind: "queue-wait", op: e.op, waitedMs: e.waitedMs, behind: e.behind, behindSession: e.behindSession };
@@ -123,7 +124,7 @@ export function fromWire(w: WireError): Error {
     case "auth":
       return verbatim(new BridgeAuthError(w.port, w.sentToken), w.message);
     case "ae":
-      return new AeError(w.message, w.stack, w.line, w.code, w.source);
+      return new AeError(w.message, w.stack, w.line, w.code, w.source, w.unreadable === true);
     case "ae-busy":
       return verbatim(new AeBusyError(w.op, w.stuck, w.evidence), w.message);
     case "queue-wait":

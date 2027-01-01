@@ -108,8 +108,9 @@ function callKey(tool: string, args: Record<string, unknown>): string {
 
 /**
  * True when the open project is the one that was open. A first save gives a
- * path to the same document; any other change of path is treated as another
- * project, because a Save As and an older copy opened from disk look alike.
+ * path to the same document, which keeps its id; with no id to go by it cannot
+ * be told from opening another project. Any other change of path counts as
+ * another project: a Save As changes the document id too (measured, AE 26.5).
  */
 function sameProject(was: ProjectId | undefined, now: ProjectId | undefined): boolean {
   if (!was || !now) return was === now;
@@ -118,8 +119,14 @@ function sameProject(was: ProjectId | undefined, now: ProjectId | undefined): bo
 
 /** Why what the user was asked about no longer holds, or null while it does. */
 export function changedSince(was: Told, now: Told | null): string | null {
-  if (!now) return "what the user was asked about is no longer there";
+  if (!now) return "what the user was asked about no longer holds";
   if (!sameProject(was.project, now.project)) {
+    if (was.project?.path === null && now.project && now.project.path !== null) {
+      return (
+        "the project had never been saved when the user was asked, and the one open now has a file. Either it was saved for the " +
+        "first time or another project was opened, and the server cannot tell which"
+      );
+    }
     return "a different project is open than when the user was asked (or it was saved under another name since)";
   }
   if (was.message === now.message && was.state === now.state) return null;
@@ -160,7 +167,9 @@ export class ConfirmationCodes {
     if (e.spent === "sent") {
       return {
         landed: "unknown",
-        why: "the call this confirmationCode was for went to After Effects and no answer came back, so it may have taken effect, or may still",
+        why:
+          "the call this confirmationCode was for never got an answer, and it is not known whether it reached After Effects, " +
+          "so it may have taken effect, or may still",
         next:
           `Read the project back first (list_comps, or list_layers on the comp) to see whether it landed. ` +
           `Only if it did not and the user still wants it, call ${tool} without a code and ask them again.`,

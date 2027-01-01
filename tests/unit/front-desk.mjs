@@ -216,6 +216,12 @@ await check("every bridge failure crosses the desk as the same kind with the sam
   const ae = fromWire(toWire(cases[4]));
   assert.equal(ae.code, "STALE_FRAME");
   assert.equal(ae.line, 3);
+  assert.equal(ae.unreadable, false);
+  // An answer nobody could read says nothing about whether the op ran, and a
+  // follower has to know that too. Absent, as an older server sends it: false.
+  const garbled = toWire(new errors.AeError("Bridge returned non-JSON", undefined, undefined, undefined, undefined, true));
+  assert.equal(fromWire(JSON.parse(JSON.stringify(garbled))).unreadable, true);
+  assert.equal("unreadable" in toWire(cases[4]), false, "an ordinary error's wire form is unchanged");
 });
 
 await check("the two new messages are the kinds they belong to, and say something the others do not", async () => {

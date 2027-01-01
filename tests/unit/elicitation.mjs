@@ -80,8 +80,12 @@ const bridge = http.createServer((req, res) => {
     if (op === "set_comp" && args.compId === 99) await new Promise((r) => setTimeout(r, 1000));
     let result = { ok: true, op };
     if (op === "get_comp" && slowRead) await new Promise((r) => setTimeout(r, 800));
-    if (op === "get_comp") result = { id: args.compId, name: compName };
-    if (op === "list_comps") result = [{ id: 10, name: compName }, { id: 11, name: "Lower Third" }];
+    const comps = [
+      { id: 10, name: compName, width: 1920, height: 1080, duration: 5, numLayers: 3 },
+      { id: 11, name: otherName, width: 1080, height: 1920, duration: 12.5, numLayers: 1 },
+    ];
+    if (op === "get_comp") result = comps.find((c) => c.id === args.compId) ?? { id: args.compId, name: compName };
+    if (op === "list_comps") result = comps;
     if (chunked && op === "run_batch") result = { jobId: "job-1", async: true, total: args.ops.length, chunkSize: 25, driver: "server" };
     if (chunked && op === "_continue_job") result = { id: "job-1", state: "done", done: 601, total: 601, results: [] };
     if (op === "purge_unused_footage" && args.dryRun) {
@@ -98,6 +102,7 @@ const bridge = http.createServer((req, res) => {
     if (op === "list_checkpoints") {
       result = { checkpoints: [{ checkpointId: 50, compId: 10, compName: "Hero Title", label: "before easing", createdAt: "2026-10-30 10:00" }], count: 1 };
       if (noCheckpoints) result = { checkpoints: [], count: 0 };
+      if (damagedCheckpoint) result = { checkpoints: [{ checkpointId: 50, name: "x", unreadable: true }], count: 1 };
     }
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify({ ok: true, result }));
@@ -112,9 +117,11 @@ const fates = {};
 /** Holds the n-th call of an op until a promise settles. */
 let slowNth = null;
 let compName = "Hero Title";
+let otherName = "Lower Third";
 /** Moves one unused solid's id, leaving its name and the count as they were. */
 let purgeIdShift = 0;
 let noCheckpoints = false;
+let damagedCheckpoint = false;
 /** When set, get_comp takes 800 ms. */
 let slowRead = false;
 /** When set, run_batch answers as a chunked job the server drives. */
@@ -291,7 +298,7 @@ await check("code: spent without running when what the user was told no longer h
   noCheckpoints = true;
   const gone = await call(plain, "revert_comp", { checkpointId: 50, saveCurrent: false, confirmationCode: code });
   noCheckpoints = false;
-  assertRanNothing(gone, /no longer there/);
+  assertRanNothing(gone, /no longer holds/);
 });
 
 await check("code: revert asks about saveCurrent, and the answer has to be spelt out", async () => {
@@ -415,8 +422,8 @@ await check("accept: delete_comp asks, naming the comp, then runs", async () => 
   assert.equal(prompts.length, 1);
   assert.match(prompts[0].message, /"Hero Title"/);
   assert.match(prompts[0].message, /precomp layers/, "force is spelt out");
-  assert.deepEqual(ops(), ["get_comp", "get_comp", "delete_comp"], "asked, re-read under the lease, sent");
-  assert.deepEqual(seen[2].args, { compId: 10, force: true });
+  assert.deepEqual(ops(), ["get_comp", "list_comps", "get_comp", "list_comps", "delete_comp"], "asked, re-read under the lease, sent");
+  assert.deepEqual(seen.at(-1).args, { compId: 10, force: true });
 });
 
 for (const action of ["decline", "cancel"]) {
@@ -519,7 +526,7 @@ await check("AE_MCP_SKIP_CONFIRM: only a plain yes turns the prompts off", async
   seen.length = 0;
   const res = await still.client.callTool({ name: "delete_comp", arguments: { compId: 10 } });
   assert.equal(res.isError, true, "an unrecognised value dropped the prompt");
-  assert.deepEqual(ops(), ["get_comp"]);
+  assert.deepEqual(ops(), ["get_comp", "list_comps"]);
   await still.client.close();
 });
 
@@ -748,7 +755,7 @@ await check("a client answering method-not-found is asked through the agent, wit
   seen.length = 0;
   reply = () => { throw new McpError(ErrorCode.MethodNotFound, "nope"); };
   const code = codeIn(await call(asked, "delete_comp", { compId: 10 }), "delete_comp");
-  assert.deepEqual(ops(), ["get_comp"]);
+  assert.deepEqual(ops(), ["get_comp", "list_comps"]);
   assertRanNothing(await call(asked, "delete_comp", { compId: 10, confirmationCode: "deadbeef" }), /did not give out/);
   const res = await call(asked, "delete_comp", { compId: 10, confirmationCode: code });
   reply = { action: "accept", content: {} };
@@ -809,7 +816,11 @@ await check("a client that shows prompts: a made-up code changes nothing, the pr
 // ---------------------------------------------------------------------------
 
 /** Wait until the stub has seen `n` calls of `op`. */
-const sawCalls = async (op, n) => { while (seen.filter((s) => s.op === op).length < n) await new Promise((r) => setTimeout(r, 5)); };
+const sawCalls = async (op, n) => {
+  for (const until = Date.now() + 5000; seen.filter((s) => s.op === op).length < n; await new Promise((r) => setTimeout(r, 5))) {
+    assert.ok(Date.now() < until, `call ${n} of ${op} never came: ${ops()}`);
+  }
+};
 const gate = () => { let open; const p = new Promise((r) => (open = r)); return { p, open }; };
 
 for (const [label, c, name, args, readOp] of [
@@ -1019,6 +1030,114 @@ await check("batch: a comp renamed after the question, even past the ten steps s
   assertRanNothing(res, /has changed since/);
 });
 
+// ---------------------------------------------------------------------------
+// The third review of #316.
+// ---------------------------------------------------------------------------
+
+for (const [label, c] of [["prompt", asked], ["code", plain]]) {
+  await check(`revert: a renamed comp without compId is not asked about; the tool's own refusal is the answer (${label})`, async () => {
+    reply = { action: "accept", content: {} };
+    prompts.length = 0;
+    seen.length = 0;
+    compName = "Client Final";
+    const res = await call(c, "revert_comp", { checkpointId: 50 });
+    compName = "Hero Title";
+    assert.equal(prompts.length, 0);
+    assert.doesNotMatch(text(res), /has not run yet/);
+    // The stub has no checkpoint.jsx to refuse it; that it was sent is the point.
+    assert.deepEqual(writes().map((s) => s.args), [{ checkpointId: 50 }]);
+  });
+}
+
+await check("revert: the old name coming back before it runs does not let it run unasked", async () => {
+  seen.length = 0;
+  compName = "Client Final";
+  const g = gate();
+  slowNth = { op: "list_checkpoints", n: 2, until: g.p };
+  const pending = call(plain, "revert_comp", { checkpointId: 50 });
+  await sawCalls("list_checkpoints", 2);
+  compName = "Hero Title";
+  g.open();
+  const res = await pending;
+  slowNth = null;
+  assertRanNothing(res, /never asked/);
+});
+
+await check("revert: a damaged checkpoint is left to the tool's own refusal", async () => {
+  seen.length = 0;
+  damagedCheckpoint = true;
+  await call(plain, "revert_comp", { checkpointId: 50 });
+  damagedCheckpoint = false;
+  assert.deepEqual(ops(), ["list_checkpoints", "revert_comp"]);
+});
+
+await check("revert: compId decides which comp is asked about, not the checkpoint's record", async () => {
+  seen.length = 0;
+  const first = text(await call(plain, "revert_comp", { checkpointId: 50, compId: 11 }));
+  assert.match(first, /Revert the comp "Lower Third" to checkpoint/);
+  const inBatch = text(await call(plain, "run_batch", { ops: [{ op: "revert_comp", args: { checkpointId: 50, compId: 11 } }] }));
+  assert.match(inBatch, /revert the comp "Lower Third" to checkpoint/);
+});
+
+await check("two comps with one name are told apart, and only then", async () => {
+  const ask = async (name, args) => text(await call(plain, name, args));
+  const calls = (compId) => [
+    ["delete_comp", { compId }],
+    ["revert_comp", { checkpointId: 50, compId }],
+    ["run_batch", { ops: [{ op: "delete_comp", args: { compId } }] }],
+  ];
+  for (const [name, args] of calls(10)) assert.doesNotMatch(await ask(name, args), /one of 2|id 10|1920x1080/, name);
+  otherName = compName;
+  for (const [name, args] of calls(10)) assert.match(await ask(name, args), /the comp "Hero Title" \(one of 2 with that name: id 10, 1920x1080, 5 s, 3 layers\)/, name);
+  for (const [name, args] of calls(11)) assert.match(await ask(name, args), /the comp "Hero Title" \(one of 2 with that name: id 11, 1080x1920, 12\.5 s, 1 layer\)/, name);
+  otherName = "Lower Third";
+});
+
+await check("batch: each step says everything it throws away or keeps", async () => {
+  const said = text(await call(plain, "run_batch", { ops: [
+    { op: "delete_comp", args: { compId: 11, force: true, purgeUnusedSolids: true } },
+    { op: "revert_comp", args: { checkpointId: 50, saveCurrent: true } },
+  ] }));
+  assert.match(said, /delete the comp "Lower Third" and the precomp layers that use it and the solids only it used/);
+  assert.match(said, /2026-10-30 10:00, saving its current state first/);
+  compName = "Client Final";
+  const renamed = text(await call(plain, "run_batch", { ops: [{ op: "revert_comp", args: { checkpointId: 50 } }] }));
+  compName = "Hero Title";
+  assert.match(renamed, /this step will fail without compId, because the comp was called "Hero Title"/);
+});
+
+await check("saving: an ordinary save and a first save keep the code; a first save with no id says why not", async () => {
+  const here = project;
+  const across = async (before, after) => {
+    project = before;
+    const code = codeIn(await call(plain, "delete_comp", { compId: 10 }), "delete_comp");
+    project = after;
+    seen.length = 0;
+    const res = await call(plain, "delete_comp", { compId: 10, confirmationCode: code });
+    project = here;
+    return res;
+  };
+  for (const [a, b] of [[here, { ...here }], [{ path: null, docId: "d" }, { path: "/p/a.aep", docId: "d" }], [{ path: null, docId: null }, { path: null, docId: null }]]) {
+    assert.equal((await across(a, b)).isError, undefined);
+  }
+  for (const docId of [null, "d"]) {
+    const res = await across({ path: null, docId: null }, { path: "/p/a.aep", docId });
+    assertRanNothing(res, /had never been saved when the user was asked.*saved for the first time or another project was opened/);
+    assert.doesNotMatch(text(res), /a different project is open/);
+  }
+  assertRanNothing(await across(here, { path: "/p/v2.aep", docId: "new" }), /a different project is open/);
+});
+
+await check("a code whose call got no answer does not claim it reached After Effects", async () => {
+  const c = new ConfirmationCodes(() => 0);
+  const code = c.issue("delete_comp", { compId: 1 }, { message: "?" });
+  c.redeem("delete_comp", { compId: 1 }, code, { message: "?" }, 0);
+  c.settle(code, true, new errors.BridgeUnreachableError(1)); // as the front desk relays it: no cause
+  const why = c.problem("delete_comp", { compId: 1 }, code, 0).why;
+  assert.match(why, /not known whether it reached After Effects/);
+  assert.doesNotMatch(why, /went to After Effects/);
+});
+
 await check("the prompt gives up before a write queued behind it would", async () => {
   process.env.AE_MCP_WRITE_QUEUE_WAIT_MS = "4000";
   const slow = await connect({ elicitation: {} }, () => new Promise(() => {})); // a person who never answers
@@ -1032,7 +1151,7 @@ await check("the prompt gives up before a write queued behind it would", async (
   assert.match(text(res), /nobody answered the confirmation prompt within 4 seconds/);
   const other = await later;
   assert.equal(other.isError, undefined, `the queued write timed out first: ${text(other)}`);
-  assert.deepEqual(ops(), ["get_comp", "set_comp"]);
+  assert.deepEqual(writes().map((s) => s.op), ["set_comp"]);
   await slow.client.close();
 });
 
@@ -1098,7 +1217,7 @@ await check("a throw from the confirmation never leaks the reservation or the pa
     new Promise((_, rej) => setTimeout(() => rej(new Error("the next write waited on a leaked reservation")), 2000)),
   ]);
   assert.equal(next.isError, undefined, text(next));
-  assert.deepEqual(ops(), ["get_comp", "set_comp"]);
+  assert.deepEqual(writes().map((s) => s.op), ["set_comp"]);
   await broken.client.close();
 });
 

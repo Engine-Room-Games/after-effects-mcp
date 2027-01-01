@@ -668,8 +668,9 @@ and an SDK client with and without the capability.
   rebuilt under the full lease (`verify`) and the call refused unless it is the
   same question about the same open project. Item ids are small numbers that
   repeat between projects, so an id and a name are not enough; `_live_probe`
-  gives the path and the XMP document id. A Save As in between also refuses: it
-  cannot be told from an older copy opened from disk. `purge_unused_footage`
+  gives the path and the XMP document id. An ordinary save changes neither, and
+  a first save keeps the id. A Save As changes both, so it refuses like another
+  project; so does a first save of a project that had no id, in words of its own. `purge_unused_footage`
   removes whatever is unused at the time, not
   a list — so its `verify` also re-reads the dry run
   and refuses, nothing changed, unless it is the same item ids. That holds
@@ -684,7 +685,10 @@ and an SDK client with and without the capability.
   Effects' to finish.
 - **The prompt names its subject.** For `revert_comp` that is the comp it will
   overwrite, by its name now; the checkpoint's recorded name is added when it
-  differs, since with a `compId` the tool goes ahead on a renamed comp. A
+  differs, since with a `compId` the tool goes ahead on a renamed comp. Without
+  one the tool refuses a renamed comp, so nobody is asked and that refusal is
+  the answer. A comp that shares its name with another is also given its id,
+  size, duration and layer count. A
   pre-read (`get_comp`, `list_comps`, `list_checkpoints`, `_live_probe`, a
   `dryRun` purge) is a read: no undo step. A pre-read
   that fails is answered like the forward would be (`bridgeFailure`), except a
