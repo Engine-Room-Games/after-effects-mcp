@@ -569,14 +569,21 @@ and an SDK client with and without the capability.
     code straight back. The point is that skipping the question becomes a
     deliberate act against a written instruction. No message claims more.
   - *One code, one run.* Random, in memory, 10 minutes, bound to the tool and a
-    digest of its parsed arguments. Asking again replaces the earlier code, so
-    one yes cannot run twice.
+    digest of its parsed arguments, with documented defaults dropped so that
+    `force: false` and no `force` are one call. Asking again replaces the
+    earlier code, so one yes cannot run twice.
   - *Checked where nothing can slip in between.* A hopeless code is refused
     before queueing; the real check (`redeem`) is under the full write lease,
-    against the question rebuilt there. A changed comp name, purge id set or
-    checkpoint spends the code and runs nothing. A failed read keeps it. A batch
-    is asked about by id with no pre-read, so its code is bound to the steps
-    and not to the comps' names.
+    against the question rebuilt there. A changed comp name, purge id set,
+    checkpoint or open project spends the code and runs nothing. A failed read
+    keeps it, and a Stop withdraws it.
+  - *A sent call with no answer is not "nothing was changed".* A code is marked
+    `sent` at the forward and settled by the answer. After a timeout, a reset or
+    a Stop mid-run it stays `sent`, and presenting it again says to read the
+    project back. It is given back only where `provesUnsent` holds.
+    `BridgeUnreachableError` alone is not proof (any unrecognised fetch failure
+    becomes one, and a desk relay loses the cause), so a refused connection
+    relayed by the front desk counts as unknown.
   - *`saveCurrent` is the exception to "exact arguments".* It is the user's
     answer, which the prompt collects as a field, so a revert's code leaves it
     out of the digest and instead refuses a call that does not state it.
@@ -657,18 +664,29 @@ and an SDK client with and without the capability.
   Reads take no lease and are never held. With no front desk, the per-session
   queue *is* the whole lock, and the one held is this process's.
 - **What was approved is what runs.** Another session (or the person in After
-  Effects) can still change the project during the prompt. `delete_comp` and
-  `revert_comp` re-resolve their target when they run, so a stale prompt costs
-  a refusal. `purge_unused_footage` removes whatever is unused at the time, not
-  a list — so the prompt's `verify` re-reads the dry run under the full lease
+  Effects) can still change the project during the prompt, so the question is
+  rebuilt under the full lease (`verify`) and the call refused unless it is the
+  same question about the same open project. Item ids are small numbers that
+  repeat between projects, so an id and a name are not enough; `_live_probe`
+  gives the path and the XMP document id. A Save As in between also refuses: it
+  cannot be told from an older copy opened from disk. `purge_unused_footage`
+  removes whatever is unused at the time, not
+  a list — so its `verify` also re-reads the dry run
   and refuses, nothing changed, unless it is the same item ids. That holds
   when the first dry run found nothing too: nobody is asked (`ask: false`),
   but the empty set is still re-checked, or whatever became unused meanwhile
   would be purged unasked. Done on the
   server, not as a new panel argument, because the panel does not update
   itself.
-- **The prompt names its subject.** A pre-read (`get_comp`,
-  `list_checkpoints`, a `dryRun` purge) is a read: no undo step. A pre-read
+- **A Stop is honoured up to the forward.** The re-read can wait minutes on a
+  busy After Effects, and nothing listens for the cancel meanwhile, so
+  `server.ts` asks once more right before sending. After that the call is After
+  Effects' to finish.
+- **The prompt names its subject.** For `revert_comp` that is the comp it will
+  overwrite, by its name now; the checkpoint's recorded name is added when it
+  differs, since with a `compId` the tool goes ahead on a renamed comp. A
+  pre-read (`get_comp`, `list_comps`, `list_checkpoints`, `_live_probe`, a
+  `dryRun` purge) is a read: no undo step. A pre-read
   that fails is answered like the forward would be (`bridgeFailure`), except a
   timeout: the bridge's sentence says the op may still land, true of a write
   and false here, so `preReadFailureMessage` says no change was sent. Nothing
@@ -681,9 +699,10 @@ and an SDK client with and without the capability.
 - **A batch asks once, up front.** Otherwise wrapping `delete_comp` in a
   `run_batch` would be a way round the prompt. When any step, at any depth, is
   one of the three (a dry-run purge excepted), `run_batch` asks once before
-  anything runs, listing those steps by path; decline runs none of it. No
-  pre-read — a step can name a comp an earlier step creates — so the steps are
-  named by id, and a purge step says it removes whatever is unused when it
+  anything runs, listing those steps by path; decline runs none of it.
+  Comps and checkpoints are named from one `list_comps` and one
+  `list_checkpoints`, and every name is held to, not only the ten steps shown.
+  A purge step says it removes whatever is unused when it
   runs, since no list can be approved in advance. `run_jsx`, in or out of a
   batch, can do anything and is not asked about: this is a convenience for the
   person, not a security boundary, and the client's own tool approval is the

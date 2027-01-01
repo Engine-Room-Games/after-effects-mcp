@@ -61,13 +61,27 @@ const bridge = http.createServer((req, res) => {
   req.on("data", (c) => (body += c));
   req.on("end", async () => {
     const { op, args } = JSON.parse(body || "{}");
+    if (op === "_live_probe") {
+      probes++;
+      res.setHeader("content-type", "application/json");
+      return res.end(JSON.stringify({ ok: true, result: { numItems: 3, ...project } }));
+    }
     seen.push({ op, args });
+    if (slowNth?.op === op && seen.filter((s) => s.op === op).length === slowNth.n) await slowNth.until;
+    const fate = fates[op];
+    if (fate && !args.dryRun) {
+      delete fates[op];
+      if (fate === "drop") return req.socket.destroy();
+      if (fate === "garbage") return res.end("<html>");
+      await fate;
+    }
     if (op === "get_comp" && args.compId === 666) await new Promise((r) => setTimeout(r, 1000));
     if (op === "delete_comp" && args.compId === 777) await new Promise((r) => setTimeout(r, 1500));
     if (op === "set_comp" && args.compId === 99) await new Promise((r) => setTimeout(r, 1000));
     let result = { ok: true, op };
     if (op === "get_comp" && slowRead) await new Promise((r) => setTimeout(r, 800));
     if (op === "get_comp") result = { id: args.compId, name: compName };
+    if (op === "list_comps") result = [{ id: 10, name: compName }, { id: 11, name: "Lower Third" }];
     if (chunked && op === "run_batch") result = { jobId: "job-1", async: true, total: args.ops.length, chunkSize: 25, driver: "server" };
     if (chunked && op === "_continue_job") result = { id: "job-1", state: "done", done: 601, total: 601, results: [] };
     if (op === "purge_unused_footage" && args.dryRun) {
@@ -90,6 +104,13 @@ const bridge = http.createServer((req, res) => {
   });
 });
 let stubPurgeEmpty = false;
+/** The open project, as `_live_probe` reports it. Its reads are counted, not put in `seen`. */
+let project = { path: "/p/spot.aep", docId: "xmp.did:1" };
+let probes = 0;
+/** What happens to the next call of an op: "drop" the socket, answer "garbage", or wait for a promise. */
+const fates = {};
+/** Holds the n-th call of an op until a promise settles. */
+let slowNth = null;
 let compName = "Hero Title";
 /** Moves one unused solid's id, leaving its name and the count as they were. */
 let purgeIdShift = 0;
@@ -112,6 +133,7 @@ process.env.AE_MCP_PORT = String(port);
 const { createServer } = await import(dist("server.js"));
 const { WriteQueue } = await import(dist("bridge", "writeQueue.js"));
 const { confirmWithUser, notRunMessage, cannotElicit, confirmTimeoutMs, skipConfirm, CONFIRMED_OPS } = await import(dist("tools", "confirm.js"));
+const errors = await import(dist("util", "errors.js"));
 const { ConfirmationCodes, CODE_TTL_MS } = await import(dist("tools", "confirmCodes.js"));
 const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
 const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
@@ -152,7 +174,7 @@ function codeIn(res, tool) {
   return m[1];
 }
 /** The ops that change something: everything but the reads made for the question. */
-const writes = () => seen.filter((s) => !["get_comp", "list_checkpoints"].includes(s.op) && !s.args.dryRun);
+const writes = () => seen.filter((s) => !["get_comp", "list_comps", "list_checkpoints"].includes(s.op) && !s.args.dryRun);
 function assertRanNothing(res, why) {
   assert.equal(res.isError, true, text(res));
   assert.match(text(res), /was not run/);
@@ -164,8 +186,8 @@ const DESTRUCTIVE = [
   ["delete_comp", { compId: 10 }, {}, /Delete the comp "Hero Title"\?/],
   ["purge_unused_footage", {}, {}, /Remove 2 unused solids.*"Black Solid 1", "Red Solid 2"/],
   ["revert_comp", { checkpointId: 50 }, { saveCurrent: false }, /Revert the comp "Hero Title" to checkpoint "before easing"/],
-  ["run_batch", { ops: [{ op: "set_comp", args: { compId: 11, name: "a" } }, { op: "delete_comp", args: { compId: 10 } }] }, {}, /ops\[1\]: delete comp 10/],
-  ["run_batch", { ops: [{ op: "run_batch", args: { ops: [{ op: "revert_comp", args: { checkpointId: 50 } }] } }] }, {}, /ops\[0\]\.args\.ops\[0\]: revert a comp to checkpoint 50/],
+  ["run_batch", { ops: [{ op: "set_comp", args: { compId: 11, name: "a" } }, { op: "delete_comp", args: { compId: 10 } }] }, {}, /ops\[1\]: delete the comp "Hero Title"/],
+  ["run_batch", { ops: [{ op: "run_batch", args: { ops: [{ op: "revert_comp", args: { checkpointId: 50 } }] } }] }, {}, /ops\[0\]\.args\.ops\[0\]: revert the comp "Hero Title" to checkpoint "before easing"/],
 ];
 
 for (const [name, args, answers, question] of DESTRUCTIVE) {
@@ -311,7 +333,7 @@ await check("code: a chunked batch asks first, then runs without the code reachi
   const big = { ops: [...Array.from({ length: 600 }, () => ({ op: "create_comp", args: { name: "n" } })), { op: "delete_comp", args: { compId: 10 } }] };
   seen.length = 0;
   const code = codeIn(await call(plain, "run_batch", big), "run_batch");
-  assert.deepEqual(ops(), []);
+  assert.deepEqual(ops(), ["list_comps"]);
   chunked = true;
   const res = await call(plain, "run_batch", { ...big, confirmationCode: code });
   assert.equal(res.isError, undefined, text(res));
@@ -393,8 +415,8 @@ await check("accept: delete_comp asks, naming the comp, then runs", async () => 
   assert.equal(prompts.length, 1);
   assert.match(prompts[0].message, /"Hero Title"/);
   assert.match(prompts[0].message, /precomp layers/, "force is spelt out");
-  assert.deepEqual(ops(), ["get_comp", "delete_comp"]);
-  assert.deepEqual(seen[1].args, { compId: 10, force: true });
+  assert.deepEqual(ops(), ["get_comp", "get_comp", "delete_comp"], "asked, re-read under the lease, sent");
+  assert.deepEqual(seen[2].args, { compId: 10, force: true });
 });
 
 for (const action of ["decline", "cancel"]) {
@@ -570,7 +592,7 @@ await check("a later write from the same session waits behind a pending confirma
   const [res, other] = await Promise.all([pending, later]);
   assert.equal(res.isError, undefined, text(res));
   assert.equal(other.isError, undefined, text(other));
-  assert.deepEqual(ops(), ["get_comp", "delete_comp", "set_comp"], "the agent's order was not kept");
+  assert.deepEqual(writes().map((s) => s.op), ["delete_comp", "set_comp"], "the agent's order was not kept");
 });
 
 await check("reads are not held by a pending confirmation", async () => {
@@ -654,9 +676,9 @@ await check("batch: a destructive step anywhere asks once, listing the steps; de
   assert.match(text(res), /run_batch was not run/);
   assert.equal(prompts.length, 1);
   assert.match(prompts[0].message, /batch of 3 steps/);
-  assert.match(prompts[0].message, /ops\[1\]\.args\.ops\[0\]: delete comp 10/);
+  assert.match(prompts[0].message, /ops\[1\]\.args\.ops\[0\]: delete the comp "Hero Title" and the precomp/);
   assert.match(prompts[0].message, /ops\[2\]: remove whatever solids are unused/);
-  assert.deepEqual(ops(), [], `something reached the bridge: ${ops()}`);
+  assert.deepEqual(writes(), [], `something reached the bridge: ${ops()}`);
 });
 
 await check("batch: accept runs the batch as sent", async () => {
@@ -664,7 +686,7 @@ await check("batch: accept runs the batch as sent", async () => {
   reply = { action: "accept", content: {} };
   const res = await asked.client.callTool({ name: "run_batch", arguments: destructiveBatch });
   assert.equal(res.isError, undefined, text(res));
-  assert.deepEqual(ops(), ["run_batch"]);
+  assert.deepEqual(writes().map((s) => s.op), ["run_batch"]);
 });
 
 await check("batch: nothing destructive (or only a dry-run purge) asks nothing", async () => {
@@ -782,6 +804,221 @@ await check("a client that shows prompts: a made-up code changes nothing, the pr
   assert.deepEqual(writes().map((s) => s.args), [{ compId: 10 }]);
 });
 
+// ---------------------------------------------------------------------------
+// The second review of #316: stopping, naming the right thing, unknown outcomes.
+// ---------------------------------------------------------------------------
+
+/** Wait until the stub has seen `n` calls of `op`. */
+const sawCalls = async (op, n) => { while (seen.filter((s) => s.op === op).length < n) await new Promise((r) => setTimeout(r, 5)); };
+const gate = () => { let open; const p = new Promise((r) => (open = r)); return { p, open }; };
+
+for (const [label, c, name, args, readOp] of [
+  ["code path, delete_comp", plain, "delete_comp", { compId: 10 }, "get_comp"],
+  ["code path, run_batch", plain, "run_batch", { ops: [{ op: "delete_comp", args: { compId: 10 } }] }, "list_comps"],
+  ["prompt path, delete_comp", asked, "delete_comp", { compId: 10 }, "get_comp"],
+  ["prompt path, revert_comp", asked, "revert_comp", { checkpointId: 50 }, "list_checkpoints"],
+  ["prompt path, a purge with nothing to ask about", asked, "purge_unused_footage", {}, "purge_unused_footage"],
+]) {
+  await check(`stop during the re-read under the lease sends nothing (${label})`, async () => {
+    reply = { action: "accept", content: {} };
+    const extra = c === plain ? { confirmationCode: codeIn(await call(plain, name, args), name) } : {};
+    seen.length = 0;
+    stubPurgeEmpty = name === "purge_unused_footage";
+    const g = gate();
+    const nth = c === plain ? 1 : 2; // the prompt path has already read it once to ask
+    if (nth === 1) fates[readOp] = g.p;
+    else slowNth = { op: readOp, n: 2, until: g.p };
+    const ac = new AbortController();
+    const pending = c.client.callTool({ name, arguments: { ...args, ...extra } }, undefined, { signal: ac.signal }).then(() => {}, () => {});
+    await sawCalls(readOp, nth);
+    ac.abort();
+    await pending;
+    await new Promise((r) => setTimeout(r, 30));
+    g.open();
+    // A later write only gets its turn once the stopped call has let go.
+    await call(c, "set_comp", { compId: 11, name: "after" });
+    stubPurgeEmpty = false;
+    slowNth = null;
+    assert.deepEqual(writes().map((s) => s.op), ["set_comp"], "the stopped call still ran");
+    if (c === plain) {
+      seen.length = 0;
+      assertRanNothing(await call(plain, name, { ...args, ...extra }), /withdrawn when the call using it was stopped/);
+    }
+  });
+}
+
+for (const [label, c] of [["prompt", asked], ["code", plain]]) {
+  await check(`revert names the comp it will overwrite, and the checkpoint apart from it (${label})`, async () => {
+    compName = "Client Final";
+    reply = { action: "decline" };
+    prompts.length = 0;
+    seen.length = 0;
+    const res = await call(c, "revert_comp", { checkpointId: 50, compId: 10 });
+    compName = "Hero Title";
+    const said = c === asked ? prompts[0].message : text(res);
+    assert.match(said, /Revert the comp "Client Final" to checkpoint "before easing"/);
+    assert.match(said, /taken when the comp was called "Hero Title"/);
+    assert.equal(seen.find((s) => s.op === "get_comp").args.compId, 10);
+  });
+}
+
+await check("revert: refused when the comp to overwrite is renamed after the question, by code and by prompt", async () => {
+  const args = { checkpointId: 50, compId: 10, saveCurrent: false };
+  const code = codeIn(await call(plain, "revert_comp", args), "revert_comp");
+  seen.length = 0;
+  compName = "Client Final";
+  assertRanNothing(await call(plain, "revert_comp", { ...args, confirmationCode: code }), /has changed since.*Client Final/);
+  compName = "Hero Title";
+  reply = () => { compName = "Client Final"; return { action: "accept", content: {} }; };
+  const res = await call(asked, "revert_comp", args);
+  compName = "Hero Title";
+  reply = { action: "accept", content: {} };
+  assertRanNothing(res, /has changed since.*Client Final/);
+});
+
+await check("revert: says so when the checkpoint is not kept", async () => {
+  assert.match(text(await call(plain, "revert_comp", { checkpointId: 50, keepCheckpoint: false })), /The checkpoint itself is deleted afterwards/);
+  assert.doesNotMatch(text(await call(plain, "revert_comp", { checkpointId: 50 })), /deleted afterwards/);
+});
+
+for (const [label, arrange] of [
+  ["a timeout", () => { process.env.AE_MCP_OP_TIMEOUT_MS = "200"; const g = gate(); fates.delete_comp = g.p; return g.open; }],
+  ["a dropped connection", () => { fates.delete_comp = "drop"; return () => {}; }],
+  ["an answer that cannot be read", () => { fates.delete_comp = "garbage"; return () => {}; }],
+]) {
+  await check(`reusing a code after ${label} does not claim nothing was changed`, async () => {
+    const args = { compId: 10 };
+    const code = codeIn(await call(plain, "delete_comp", args), "delete_comp");
+    const done = arrange();
+    const first = await call(plain, "delete_comp", { ...args, confirmationCode: code });
+    delete process.env.AE_MCP_OP_TIMEOUT_MS;
+    done();
+    assert.equal(first.isError, true);
+    seen.length = 0;
+    const again = await call(plain, "delete_comp", { ...args, confirmationCode: code });
+    assert.equal(again.isError, true);
+    assert.match(text(again), /may have taken effect, or may still/);
+    assert.match(text(again), /Read the project back first/);
+    assert.doesNotMatch(text(again), /was not run|Nothing in the After Effects project was changed/);
+    assert.deepEqual(ops(), []);
+  });
+}
+
+await check("a code used by a call that was stopped while After Effects ran it is an unknown outcome too", async () => {
+  const code = codeIn(await call(plain, "delete_comp", { compId: 10 }), "delete_comp");
+  seen.length = 0;
+  const g = gate();
+  fates.delete_comp = g.p;
+  const ac = new AbortController();
+  const pending = plain.client.callTool({ name: "delete_comp", arguments: { compId: 10, confirmationCode: code } }, undefined, { signal: ac.signal }).then(() => {}, () => {});
+  await sawCalls("delete_comp", 1);
+  ac.abort();
+  await pending;
+  g.open();
+  await call(plain, "set_comp", { compId: 11, name: "after" });
+  assert.match(text(await call(plain, "delete_comp", { compId: 10, confirmationCode: code })), /may have taken effect/);
+});
+
+await check("settle: a code comes back only on proof that nothing was sent", async () => {
+  const told = { message: "Delete?" };
+  const args = { compId: 1 };
+  const fate = (error, delivered = true) => {
+    const c = new ConfirmationCodes(() => 0);
+    const code = c.issue("delete_comp", args, told);
+    assert.equal(c.redeem("delete_comp", args, code, told, 0), null);
+    c.settle(code, delivered, error);
+    return c.problem("delete_comp", args, code, 0);
+  };
+  const refused = new errors.BridgeUnreachableError(1, Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("x"), { code: "ECONNREFUSED" }) }));
+  const broken = new errors.BridgeUnreachableError(1, Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("x"), { code: "EPIPE" }) }));
+  for (const e of [refused, broken, new errors.BridgeAuthError(1, true), new errors.DeskPlaceLostError("delete_comp", "gone"), new errors.DeskRefusedError("too large")]) {
+    assert.equal(fate(e), null, `${e.name}: the code was lost though nothing was sent`);
+    assert.match(fate(e, false).why, /stopped/);
+  }
+  const unknownCause = new errors.BridgeUnreachableError(1, new TypeError("fetch failed"));
+  for (const e of [unknownCause, new errors.BridgeUnreachableError(1), new errors.BridgeTimeoutError(1, 5), new errors.BridgeResetError(1, "delete_comp"), new errors.FrontDeskLostError(1, "delete_comp"), new Error("?")]) {
+    assert.equal(fate(e).landed, "unknown", `${e.name}: claims to know`);
+  }
+  assert.match(fate(undefined).why, /already been used/);
+  assert.match(fate(new errors.AeError("No comp with id 1")).why, /already been used/);
+});
+
+await check("a panel lost between the re-read and the forward leaves the code usable", async () => {
+  const code = codeIn(await call(plain, "delete_comp", { compId: 10 }), "delete_comp");
+  // The bridge refuses the connection the moment the re-read has answered.
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (url, init) =>
+    /"op":"delete_comp"/.test(String(init?.body))
+      ? Promise.reject(Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) }))
+      : realFetch(url, init);
+  const lost = await call(plain, "delete_comp", { compId: 10, confirmationCode: code });
+  globalThis.fetch = realFetch;
+  assert.match(text(lost), /Cannot reach the After Effects panel/);
+  const ok = await call(plain, "delete_comp", { compId: 10, confirmationCode: code });
+  assert.equal(ok.isError, undefined, text(ok));
+});
+
+await check("a refusal never ends in two full stops, and a withdrawn code is not called answered", async () => {
+  assert.doesNotMatch(notRunMessage("x", "It can be undone with Edit > Undo."), /\.\./);
+  const c = new ConfirmationCodes(() => 0);
+  const code = c.issue("delete_comp", { compId: 1 }, { message: "Delete?" });
+  c.withdraw("delete_comp", { compId: 1 });
+  assert.doesNotMatch(c.problem("delete_comp", { compId: 1 }, code, 0).why, /answered/);
+});
+
+await check("spelling out a default is the same call, so refusing one withdraws the other's code", async () => {
+  const c = new ConfirmationCodes(() => 0);
+  for (const [tool, bare, spelt] of [
+    ["delete_comp", { compId: 1 }, { compId: 1, force: false, purgeUnusedSolids: false }],
+    ["purge_unused_footage", {}, { solidsOnly: true, dryRun: false }],
+    ["revert_comp", { checkpointId: 1, saveCurrent: false }, { checkpointId: 1, saveCurrent: false, keepCheckpoint: true }],
+    ["run_batch", { ops: [{ op: "delete_comp", args: { compId: 1 } }] }, { ops: [{ op: "delete_comp", args: { compId: 1, force: false } }], transactional: true }],
+  ]) {
+    const code = c.issue(tool, bare, { message: "?" });
+    assert.equal(c.problem(tool, spelt, code, 0), null, tool);
+    c.withdraw(tool, spelt);
+    assert.match(c.problem(tool, bare, code, 0).why, /withdrawn/, tool);
+  }
+  const code = c.issue("delete_comp", { compId: 1 }, { message: "?" });
+  assert.match(c.problem("delete_comp", { compId: 1, force: true }, code, 0).why, /different arguments/);
+});
+
+await check("another project opened since, with the same comp id and name: refused, by code and by prompt", async () => {
+  const here = project;
+  for (const [name, args, answers] of DESTRUCTIVE) {
+    project = here;
+    const code = codeIn(await call(plain, name, args), name);
+    seen.length = 0;
+    project = { path: "/p/other.aep", docId: "xmp.did:2" };
+    assertRanNothing(await call(plain, name, { ...args, ...answers, confirmationCode: code }), /a different project is open/);
+    project = here;
+    reply = () => { project = { path: "/p/other.aep", docId: "xmp.did:2" }; return { action: "accept", content: {} }; };
+    assertRanNothing(await call(asked, name, args), /a different project is open/);
+  }
+  reply = { action: "accept", content: {} };
+  // A first save is the same document with a path at last.
+  project = { path: null, docId: "xmp.did:3" };
+  const code = codeIn(await call(plain, "delete_comp", { compId: 10 }), "delete_comp");
+  project = { path: "/p/new.aep", docId: "xmp.did:3" };
+  const ok = await call(plain, "delete_comp", { compId: 10, confirmationCode: code });
+  project = here;
+  assert.equal(ok.isError, undefined, text(ok));
+  assert.ok(probes > 0);
+});
+
+await check("batch: a comp renamed after the question, even past the ten steps shown, stops the whole batch", async () => {
+  const many = { ops: [...Array.from({ length: 11 }, () => ({ op: "delete_comp", args: { compId: 11 } })), { op: "delete_comp", args: { compId: 10 } }] };
+  const first = await call(plain, "run_batch", many);
+  const code = codeIn(first, "run_batch");
+  assert.match(text(first), /delete the comp "Lower Third"/);
+  assert.doesNotMatch(text(first), /Hero Title/, "the twelfth step is past what is shown");
+  seen.length = 0;
+  compName = "Client Final";
+  const res = await call(plain, "run_batch", { ...many, confirmationCode: code });
+  compName = "Hero Title";
+  assertRanNothing(res, /has changed since/);
+});
+
 await check("the prompt gives up before a write queued behind it would", async () => {
   process.env.AE_MCP_WRITE_QUEUE_WAIT_MS = "4000";
   const slow = await connect({ elicitation: {} }, () => new Promise(() => {})); // a person who never answers
@@ -842,7 +1079,7 @@ await check("front desk: a pending prompt in one session does not hold another s
   release();
   const res = await pending;
   assert.equal(res.isError, undefined, text(res));
-  assert.deepEqual(ops(), ["get_comp", "set_comp", "delete_comp"]);
+  assert.deepEqual(writes().map((s) => s.op), ["set_comp", "delete_comp"]);
   await a.client.close();
   await b.client.close();
 });

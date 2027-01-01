@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import type { HttpClient } from "../bridge/httpClient.js";
 import { opTimeoutMs } from "../bridge/httpClient.js";
 import type { QueueWait, WriteLease, WriteQueue } from "../bridge/writeQueue.js";
-import { BridgeBusyError, BridgeTimeoutError, DeskPlaceLostError, FrontDeskLostError, WriteQueueCancelledError } from "../util/errors.js";
+import { BridgeBusyError, BridgeTimeoutError, DeskPlaceLostError, FrontDeskLostError, WriteQueueCancelledError, DeskRefusedError } from "../util/errors.js";
 import { logger } from "../util/logger.js";
 import { DESK_ID, DESK_NONCE_HEADER, DESK_PROTOCOL, FEATURE_YIELD_READS, DESK_TOKEN_HEADER, STALL_BEATS, bodyAllowanceMs, monoMs, readDeskFile, sweepStaleDeskFiles, type FrontDeskOptions } from "./config.js";
 import { DeadlinePassedError, FrontDesk, LeaseNotHeldError, deskProof, type DeskForwarder } from "./desk.js";
@@ -435,7 +435,7 @@ export class SessionLine {
           again = "expired";
           continue;
         case "rejected":
-          throw new Error(
+          throw new DeskRefusedError(
             r.status === 413
               ? `\`${displayOp(op)}\` was not sent: its request is larger than the front desk accepts. Nothing reached ` +
                   "After Effects. Split the work into smaller calls — several smaller run_batch calls rather than one."

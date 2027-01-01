@@ -51,7 +51,7 @@ import { resolveRunJsxSource, type ResolvedRunJsxArgs, type RunJsxArgs } from ".
 import { runJsxViaServer } from "./tools/runJsxAssembly.js";
 import { toolAnnotations } from "./tools/annotations.js";
 import { ConfirmationCodes, splitConfirmationCode } from "./tools/confirmCodes.js";
-import { askInChatMessage, toldBy, mayAsk, buildPrompt, confirmTimeoutMs, clientCanElicit, confirmWithUser, notRunMessage, preReadFailureMessage, skipConfirm, SKIP_CONFIRM_ENV, type ConfirmOutcome, type ConfirmPrompt } from "./tools/confirm.js";
+import { askInChatMessage, codeRefusalMessage, toldBy, mayAsk, buildPrompt, confirmTimeoutMs, clientCanElicit, confirmWithUser, notRunMessage, preReadFailureMessage, skipConfirm, SKIP_CONFIRM_ENV, type ConfirmOutcome, type ConfirmPrompt } from "./tools/confirm.js";
 import {
   disabledOps,
   disabledToolMessage,
@@ -954,13 +954,23 @@ export function createServer(opts: CreateServerOptions = {}) {
     // cannot land before it, and no other session waits on a dialog. The
     // front desk's lock is taken after the answer (`withDesk`).
     let lease: WriteLease | null = null;
+    /** The code this call is running on, for `codes.settle` once After Effects has answered. */
+    let spentCode: string | undefined;
+    // A Stop while After Effects was busy with one of the reads below arrives
+    // after the last thing that listens for it. Asked just before the forward.
+    const stopped = () => extra?.signal?.aborted === true;
+    const stoppedResult = () => errorResult(notRunMessage(name, "the call was cancelled before it was sent to After Effects"));
     if (askFirst && mayAsk(name)) {
       const canPrompt = clientCanElicit(server.getClientCapabilities());
       const asRecord = () => args as Record<string, unknown>;
+      // Pressing Stop takes the yes back with it.
+      const dropCodeIfStopped = () => {
+        if (stopped()) codes.withdraw(name, asRecord(), "stopped");
+      };
       // A code that cannot work is refused before the call waits for anything.
       if (!canPrompt && confirmationCode !== undefined) {
         const refusal = codes.problem(name, asRecord(), confirmationCode, calledAt);
-        if (refusal) return errorResult(notRunMessage(name, refusal.why, refusal.next));
+        if (refusal) return errorResult(codeRefusalMessage(name, refusal));
       }
       let reserved: WriteLease;
       let reservedAt = 0;
@@ -968,12 +978,14 @@ export function createServer(opts: CreateServerOptions = {}) {
         reserved = await line.reserve(name, extra?.signal);
         reservedAt = Date.now();
       } catch (e) {
+        dropCodeIfStopped();
         return fail(name, (e as Error).message);
       }
       let readOp = "";
       const preRead = (op: string, a: Record<string, unknown>, write: boolean) => {
         readOp = op;
-        return toAe(op, a, { write, onWait });
+        // An internal read goes the way every internal op does (tools/internalOps.ts).
+        return op === "_live_probe" ? internalVia(() => write, onWait)(op, a) : toAe(op, a, { write, onWait });
       };
       // A pre-read that fails is answered like the forward would be, except a
       // timeout: its sentence says the op may still land, and none was sent.
@@ -1044,6 +1056,7 @@ export function createServer(opts: CreateServerOptions = {}) {
         lease = await line.withDesk(name, reserved, extra?.signal, onWait);
       } catch (e) {
         // withDesk has released the reservation.
+        dropCodeIfStopped();
         return fail(name, (e as Error).message);
       }
       // What the person approved, re-read under the full lease: no other MCP
@@ -1054,13 +1067,20 @@ export function createServer(opts: CreateServerOptions = {}) {
           now = await buildPrompt(name, asRecord(), (op, a) => preRead(op, a, true));
         } catch (e) {
           lease.release();
+          dropCodeIfStopped();
           return preReadFailure(e);
+        }
+        if (stopped()) {
+          lease.release();
+          dropCodeIfStopped();
+          return stoppedResult();
         }
         const refusal = codes.redeem(name, asRecord(), confirmationCode!, toldBy(now), calledAt);
         if (refusal) {
           lease.release();
-          return errorResult(notRunMessage(name, refusal.why, refusal.next));
+          return errorResult(codeRefusalMessage(name, refusal));
         }
+        spentCode = confirmationCode;
       } else if (prompt?.verify) {
         let why: string | null;
         try {
@@ -1084,6 +1104,10 @@ export function createServer(opts: CreateServerOptions = {}) {
         // never reached After Effects, and all three say so.
         return fail(name, (e as Error).message);
       }
+    }
+    if (lease !== null && stopped()) {
+      lease.release();
+      return stoppedResult();
     }
     const wait: QueueWait | null = lease?.wait ?? null;
 
@@ -1143,10 +1167,18 @@ export function createServer(opts: CreateServerOptions = {}) {
             ? await frames.run(name as ImageTool, args, (op, a) => sendInternal(op, a))
             : name === "run_jsx"
               ? await runJsxViaServer(args as ResolvedRunJsxArgs, sendInternal, (op, a) => runner.runOp(op, a))
-              : await runner.runOp(
-                  name,
-                  name === "run_batch" ? { ...(args as Record<string, unknown>), __driver: "server" } : args
-                )
+              : await runner
+                  .runOp(name, name === "run_batch" ? { ...(args as Record<string, unknown>), __driver: "server" } : args)
+                  .then(
+                    (r) => {
+                      if (spentCode !== undefined) codes.settle(spentCode, !stopped());
+                      return r;
+                    },
+                    (e: unknown) => {
+                      if (spentCode !== undefined) codes.settle(spentCode, !stopped(), e ?? new Error("unknown failure"));
+                      throw e;
+                    }
+                  )
       );
       const result = lifted.value;
 

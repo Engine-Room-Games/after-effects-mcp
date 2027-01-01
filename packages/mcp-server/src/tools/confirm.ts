@@ -47,14 +47,15 @@
  *    held by a dialog. A purge's approved list is re-read under the full lease
  *    (`verify`) and refused if it changed.
  *
- * The pre-reads (`get_comp`, `list_checkpoints`, a `dryRun` purge) are reads:
+ * The pre-reads (`get_comp`, `list_comps`, `list_checkpoints`, a `dryRun`
+ * purge, `_live_probe` for which project is open) are reads:
  * no lease, no undo step. They exist so the prompt names the comp or counts
  * the items — a person shown "delete comp 4127?" cannot answer it.
  */
 
 import { BridgeTimeoutError } from "../util/errors.js";
 import { MAX_BATCH_DEPTH } from "./policy.js";
-import { CODE_TTL_MS, type Told } from "./confirmCodes.js";
+import { CODE_TTL_MS, changedSince, type CodeRefusal, type ProjectId, type Told } from "./confirmCodes.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { ElicitRequestFormParams, ElicitResult, ClientCapabilities } from "@modelcontextprotocol/sdk/types.js";
 import { queueWaitMs } from "../bridge/writeQueue.js";
@@ -112,9 +113,17 @@ export function confirmedBatchSteps(ops: unknown): BatchStep[] {
   return out;
 }
 
-function describeStep(s: BatchStep): string {
-  if (s.op === "delete_comp") return `delete comp ${String(s.args.compId)}${s.args.force === true ? " and the precomp layers that use it" : ""}`;
-  if (s.op === "revert_comp") return `revert a comp to checkpoint ${String(s.args.checkpointId)}`;
+/** The comps and checkpoints a batch's steps can be named from, as the project is now. */
+type Names = { comps: Map<unknown, unknown>; checkpoints: Map<unknown, Record<string, unknown>> };
+
+function describeStep(s: BatchStep, names: Names): string {
+  const comp = (id: unknown) => (names.comps.has(id) ? `the comp ${quoted(names.comps.get(id))}` : `comp ${String(id)}, which is not in the project now`);
+  if (s.op === "delete_comp") return `delete ${comp(s.args.compId)}${s.args.force === true ? " and the precomp layers that use it" : ""}`;
+  if (s.op === "revert_comp") {
+    const cp = names.checkpoints.get(s.args.checkpointId);
+    if (!cp) return `revert a comp to checkpoint ${String(s.args.checkpointId)}, which is not in the project now`;
+    return `revert ${comp(s.args.compId ?? cp.compId)} to ${checkpointText(cp)}${s.args.keepCheckpoint === false ? ", then delete that checkpoint" : ""}`;
+  }
   if (s.args.dryRun === true) return "list unused footage (a dry run, removes nothing)";
   return `remove whatever ${s.args.solidsOnly === false ? "footage items" : "solids"} are unused when it runs`;
 }
@@ -170,8 +179,10 @@ export type ConfirmPrompt = {
    * other MCP write can land between this read and the write.
    */
   verify?: (read: ReadOp) => Promise<string | null>;
-  /** The exact set `message` only summarises, for a confirmation code to be bound to. */
+  /** The exact set `message` only summarises. What was agreed to is bound to it. */
   state?: string;
+  /** The project that was open when the question was made. */
+  project?: ProjectId;
 };
 
 /** A read the prompt needs. Read-only, no lease. */
@@ -188,6 +199,11 @@ function quoted(s: unknown): string {
   return `"${String(s)}"`;
 }
 
+function checkpointText(cp: Record<string, unknown>): string {
+  const which = cp.label ? `checkpoint ${quoted(cp.label)}` : `checkpoint ${String(cp.checkpointId)}`;
+  return `${which}${cp.createdAt ? `, saved ${String(cp.createdAt)}` : ""}`;
+}
+
 const UNDO_NOTE = "It can be undone in After Effects with Edit > Undo.";
 
 /**
@@ -196,21 +212,62 @@ const UNDO_NOTE = "It can be undone in After Effects with Edit > Undo.";
  * the pre-read does not know (the tool's own refusal is the better answer).
  * A pre-read that throws propagates: it is the same failure the tool would
  * have met, and nothing has been changed.
+ *
+ * Whatever is asked is tied to the open project and re-read by `verify` under
+ * the lease: item ids are small numbers that repeat from project to project,
+ * and a dialog can stay open while the user renames a comp or opens another
+ * file.
  */
 export async function buildPrompt(name: string, args: Record<string, unknown>, read: ReadOp): Promise<ConfirmPrompt | null> {
+  const prompt = await question(name, args, read);
+  if (!prompt || prompt.ask === false) return prompt;
+  prompt.project = await openProject(read);
+  const own = prompt.verify;
+  const was = toldBy(prompt)!;
+  prompt.verify = async (read) => {
+    const now = own ? { ...was, project: await openProject(read) } : toldBy(await buildPrompt(name, args, read));
+    const changed = changedSince(was, now);
+    if (changed) return `${changed.replace(/\.$/, "")}. Ask the user again`;
+    return own ? own(read) : null;
+  };
+  return prompt;
+}
+
+/** Path and document id of the open project, from the live resources' probe: constant time, no undo step. */
+async function openProject(read: ReadOp): Promise<ProjectId> {
+  const p = (await read("_live_probe", { identity: true })) as { path?: unknown; docId?: unknown } | null;
+  const text = (v: unknown) => (typeof v === "string" && v !== "" ? v : null);
+  return { path: text(p?.path), docId: text(p?.docId) };
+}
+
+async function question(name: string, args: Record<string, unknown>, read: ReadOp): Promise<ConfirmPrompt | null> {
   if (name === "run_batch") {
-    // No pre-read: a step can name a comp an earlier step creates. Asked once,
-    // for the whole batch, before any of it runs; a dry-run purge is no reason.
+    // Asked once, for the whole batch, before any of it runs; a dry-run purge
+    // is no reason.
     const steps = confirmedBatchSteps(args.ops).filter((s) => !(s.op === "purge_unused_footage" && s.args.dryRun === true));
     if (steps.length === 0) return null;
     const total = Array.isArray(args.ops) ? args.ops.length : 0;
-    const shown = steps.slice(0, 10).map((s) => `${s.path}: ${describeStep(s)}`);
+    // Two reads at most, however many steps: a user cannot answer for "comp 41".
+    const names: Names = { comps: new Map(), checkpoints: new Map() };
+    const reverts = steps.some((s) => s.op === "revert_comp");
+    if (reverts || steps.some((s) => s.op === "delete_comp")) {
+      const comps = await read("list_comps", { include: [] });
+      for (const c of (Array.isArray(comps) ? comps : []) as { id?: unknown; name?: unknown }[]) names.comps.set(c.id, c.name);
+    }
+    if (reverts) {
+      const listed = (await read("list_checkpoints", {})) as { checkpoints?: Record<string, unknown>[] } | null;
+      for (const c of listed?.checkpoints ?? []) names.checkpoints.set(c.checkpointId, c);
+    }
+    const described = steps.map((s) => `${s.path}: ${describeStep(s, names)}`);
+    const shown = described.slice(0, 10);
     const more = steps.length > shown.length ? `; and ${steps.length - shown.length} more` : "";
     return {
       message:
         `Run this batch of ${total} step${total === 1 ? "" : "s"}? ${steps.length === 1 ? "One step throws" : `${steps.length} steps throw`} work away — ` +
         `${shown.join("; ")}${more}. Declining runs none of it.`,
       requestedSchema: NO_FIELDS,
+      // Ten steps are shown and all of them are held to.
+      state: described.join("\n"),
     };
   }
   if (name === "delete_comp") {
@@ -265,11 +322,18 @@ export async function buildPrompt(name: string, args: Record<string, unknown>, r
     const listed = (await read("list_checkpoints", {})) as { checkpoints?: Record<string, unknown>[] } | null;
     const cp = (listed?.checkpoints ?? []).find((c) => c.checkpointId === args.checkpointId);
     if (!cp) return null;
-    const comp = cp.compName !== undefined ? `the comp ${quoted(cp.compName)}` : "this comp";
-    const which = cp.label ? `checkpoint ${quoted(cp.label)}` : `checkpoint ${String(cp.checkpointId)}`;
-    const when = cp.createdAt ? `, saved ${String(cp.createdAt)}` : "";
+    // The comp that will be overwritten, by the name it has now. The record's
+    // own name is what it was called when the checkpoint was taken, and with a
+    // `compId` the tool goes ahead on a comp renamed since.
+    if (args.compId === undefined && cp.originMissing === true) return null; // the tool's refusal says what to do
+    const target = (await read("get_comp", { compId: args.compId ?? cp.compId })) as { name?: unknown } | null;
+    const now = target?.name !== undefined ? target.name : cp.compName;
+    const renamed = cp.compName !== undefined && now !== cp.compName ? ` The checkpoint was taken when the comp was called ${quoted(cp.compName)}.` : "";
+    const spent = args.keepCheckpoint === false ? " The checkpoint itself is deleted afterwards." : "";
     return {
-      message: `Revert ${comp} to ${which}${when}? Every layer in it is replaced by the checkpoint's; changes made since are lost unless saved first.`,
+      message:
+        `Revert ${now !== undefined ? `the comp ${quoted(now)}` : "this comp"} to ${checkpointText(cp)}?${renamed} ` +
+        `Every layer in it is replaced by the checkpoint's; changes made since are lost unless saved first.${spent}`,
       requestedSchema: {
         type: "object",
         properties: {
@@ -309,7 +373,7 @@ export function notRunMessage(
   why: string,
   next = "Do not call it again unless the user asks you to; tell them it was not done."
 ): string {
-  return `${tool} was not run: ${why}. Nothing in the After Effects project was changed. ${next}`;
+  return `${tool} was not run: ${why}${/[.!?]$/.test(why) ? "" : "."} Nothing in the After Effects project was changed. ${next}`;
 }
 
 /**
@@ -346,7 +410,13 @@ function afterDecline(tool: string, action: "decline" | "cancel"): string {
 
 /** What a code is bound to, or null when there is nothing to ask about. */
 export function toldBy(prompt: ConfirmPrompt | null): Told | null {
-  return prompt && prompt.ask !== false ? { message: prompt.message, state: prompt.state } : null;
+  return prompt && prompt.ask !== false ? { message: prompt.message, state: prompt.state, project: prompt.project } : null;
+}
+
+/** A refused code, in words. Where the code's own call may have landed, it says so instead of "nothing was changed". */
+export function codeRefusalMessage(tool: string, r: CodeRefusal): string {
+  if (r.landed === "unknown") return `${tool} was not sent again: ${r.why}. This second call changed nothing. ${r.next}`;
+  return notRunMessage(tool, r.why, r.next);
 }
 
 /**
@@ -365,7 +435,7 @@ export function askInChatMessage(tool: string, prompt: ConfirmPrompt, code: stri
     `${tool} has not run yet: this client does not support form elicitation, so the server cannot ask the user itself. ` +
     `Nothing in the After Effects project was changed.\n` +
     `The question for the user: ${prompt.message}\n` +
-    `Ask them this in the chat${tool === "run_batch" ? ", naming the comps rather than their ids," : ""} and wait for their reply. ` +
+    `Ask them this in the chat and wait for their reply. ` +
     `Ask even if they requested it earlier: they have not seen this description. ` +
     (offersSave
       ? `Ask too whether to save the comp's current state first (saveCurrent), so that the revert can itself be reverted. `

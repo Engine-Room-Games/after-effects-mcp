@@ -362,7 +362,7 @@ export class HttpClient {
     let data: OpResult;
     try { data = (await resp.json()) as OpResult; }
     catch {
-      throw new AeError(`Bridge returned non-JSON (HTTP ${resp.status})`);
+      throw new AeError(`Bridge returned non-JSON (HTTP ${resp.status})`, undefined, undefined, undefined, undefined, true);
     }
     if (!data.ok) {
       // After Effects declining to run the call is worded by the server, so it

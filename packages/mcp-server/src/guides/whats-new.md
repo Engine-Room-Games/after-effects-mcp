@@ -75,7 +75,10 @@ only quitting and reopening After Effects will.
   changes nothing: it answers "has not run yet" with the question and a one-time
   `confirmationCode`. Ask the user in the chat, and only on their yes repeat the
   call with the code; a revert also needs `saveCurrent` true or false, as they
-  chose. The server cannot check that you asked. **This changes every client
+  chose. The server cannot check that you asked. In both kinds of app the
+  question now names the comp a revert will overwrite, even if it was renamed
+  since the checkpoint, and the call is refused if that comp is renamed or
+  another project is opened before it runs. **This changes every client
   without prompts, scripts included:** something that runs unattended and
   deletes, purges or reverts will stop at "has not run yet" until the user sets
   `AE_MCP_SKIP_CONFIRM=1` in the server's configuration (issue #313).

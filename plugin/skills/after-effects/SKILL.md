@@ -183,7 +183,9 @@ for a revert, ask too whether to save the current state first. Only on a yes,
 make the same call again with the code (and, for a revert, `saveCurrent` true or
 false as they chose). The server cannot check that you asked: sending the code
 back without their yes is you discarding their work. The code works once, for
-that exact call, for 10 minutes, and stops working if what it described changes.
+that exact call, for 10 minutes, and stops working if what it described changes
+or another project is opened. If the call timed out or lost its connection, it may
+have landed: read the project back before asking again.
 It goes on the call itself, never on a batch step. With nobody there to answer,
 leave it undone and say so.
 

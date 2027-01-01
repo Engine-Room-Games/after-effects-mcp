@@ -21,14 +21,21 @@
  * - bound to the tool and a digest of its arguments (an answer the user gives
  *   along with the yes, `saveCurrent`, is left out of the digest and must be
  *   spelt out with the code instead — see `USER_CHOICES`);
- * - bound to what the user was to be told. That is read again under the write
- *   lease, and a code whose question has changed is spent without running;
+ * - bound to what the user was to be told, and to the open project. Both are
+ *   read again under the write lease, and a code whose question has changed is
+ *   spent without running;
  * - superseded when the same call is asked about again, and withdrawn when a
- *   prompt for that call was answered, so one yes never runs twice and a code
- *   never outlives a no.
+ *   prompt for that call was sent or the call was stopped, so one yes never
+ *   runs twice and a code never outlives a no.
+ *
+ * Once its call has been handed to After Effects, a code says so until the
+ * answer is back (`settle`). A timeout or a reset never brings one, and then
+ * presenting the code again must not be told "nothing was changed".
  */
 
 import { createHash, randomBytes } from "node:crypto";
+import { schemas } from "@engineroom/shared";
+import { AeError, provesUnsent } from "../util/errors.js";
 
 /** How long the user has to answer in chat. */
 export const CODE_TTL_MS = 10 * 60_000;
@@ -42,14 +49,22 @@ const MAX_CODES = 200;
  */
 const USER_CHOICES: Readonly<Record<string, readonly string[]>> = { revert_comp: ["saveCurrent"] };
 
-/** What the user is to be told: the sentence, and any exact set behind it. */
-export type Told = { message: string; state?: string };
+/** Which project is open: its path, and the document id in its metadata. Either may be unknown. */
+export type ProjectId = { path: string | null; docId: string | null };
 
-/** Why a code runs nothing, and what to do about it. */
-export type CodeRefusal = { why: string; next: string };
+/** What the user is to be told: the sentence, any exact set behind it, and the project it is about. */
+export type Told = { message: string; state?: string; project?: ProjectId };
 
-type Spent = "used" | "superseded" | "withdrawn" | "changed";
-type Entry = { tool: string; key: string; told: string; expiresAt: number; spent?: Spent };
+/**
+ * Why a code runs nothing, and what to do about it. `landed: "unknown"` when
+ * the code's own call was sent and never answered: nothing may then be said
+ * about whether the project changed.
+ */
+export type CodeRefusal = { why: string; next: string; landed?: "unknown" };
+
+/** `sent`: handed to After Effects, and no answer has come back. */
+type Spent = "sent" | "used" | "superseded" | "withdrawn" | "stopped" | "changed";
+type Entry = { tool: string; key: string; told: Told; expiresAt: number; spent?: Spent };
 
 /** JSON with sorted keys, so key order never makes two equal calls differ. */
 function canonical(v: unknown): string {
@@ -63,13 +78,55 @@ function canonical(v: unknown): string {
 
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 
+/**
+ * The arguments without those that only spell out the default the schema
+ * documents, batch steps included: `force: false` and no `force` are the same
+ * call, and declining one has to withdraw the code of the other.
+ */
+function withoutDefaults(op: string, args: Record<string, unknown>): Record<string, unknown> {
+  const schema = (schemas.OpSchemas as Record<string, { shape?: Record<string, { meta?: () => { default?: unknown } | undefined }> }>)[op];
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(args)) {
+    const d = schema?.shape?.[k]?.meta?.()?.default;
+    if (v === undefined || (d !== undefined && canonical(d) === canonical(v))) continue;
+    out[k] = v;
+  }
+  if (op === "run_batch" && Array.isArray(out.ops)) {
+    out.ops = (out.ops as { op: string; args?: unknown }[]).map((s) => ({
+      op: s.op,
+      args: withoutDefaults(s.op, (s.args && typeof s.args === "object" ? s.args : {}) as Record<string, unknown>),
+    }));
+  }
+  return out;
+}
+
 function callKey(tool: string, args: Record<string, unknown>): string {
-  const bound = { ...args };
+  const bound = withoutDefaults(tool, args);
   for (const k of USER_CHOICES[tool] ?? []) delete bound[k];
   return digest(canonical(bound));
 }
 
-const toldKey = (t: Told) => digest(canonical([t.message, t.state ?? null]));
+/**
+ * True when the open project is the one that was open. A first save gives a
+ * path to the same document; any other change of path is treated as another
+ * project, because a Save As and an older copy opened from disk look alike.
+ */
+function sameProject(was: ProjectId | undefined, now: ProjectId | undefined): boolean {
+  if (!was || !now) return was === now;
+  return was.docId === now.docId && (was.path === now.path || (was.path === null && was.docId !== null));
+}
+
+/** Why what the user was asked about no longer holds, or null while it does. */
+export function changedSince(was: Told, now: Told | null): string | null {
+  if (!now) return "what the user was asked about is no longer there";
+  if (!sameProject(was.project, now.project)) {
+    return "a different project is open than when the user was asked (or it was saved under another name since)";
+  }
+  if (was.message === now.message && was.state === now.state) return null;
+  return was.message === now.message
+    ? "what the user was asked about has changed since, though it reads the same"
+    : `what the user was asked about has changed since. The question would now be: ${now.message}`;
+}
 
 export class ConfirmationCodes {
   private readonly codes = new Map<string, Entry>();
@@ -81,7 +138,7 @@ export class ConfirmationCodes {
     let code: string;
     do code = randomBytes(4).toString("hex");
     while (this.codes.has(code));
-    this.codes.set(code, { tool, key: callKey(tool, args), told: toldKey(told), expiresAt: this.now() + CODE_TTL_MS });
+    this.codes.set(code, { tool, key: callKey(tool, args), told, expiresAt: this.now() + CODE_TTL_MS });
     while (this.codes.size > MAX_CODES) this.codes.delete(this.codes.keys().next().value as string);
     return code;
   }
@@ -100,9 +157,19 @@ export class ConfirmationCodes {
     if (e.key !== callKey(tool, args)) {
       return refuse("that confirmationCode was given for the same tool with different arguments", `The user was asked about that other call, not this one. ${again}`);
     }
-    if (e.spent === "used") return refuse("that confirmationCode has already been used, and each one works once");
+    if (e.spent === "sent") {
+      return {
+        landed: "unknown",
+        why: "the call this confirmationCode was for went to After Effects and no answer came back, so it may have taken effect, or may still",
+        next:
+          `Read the project back first (list_comps, or list_layers on the comp) to see whether it landed. ` +
+          `Only if it did not and the user still wants it, call ${tool} without a code and ask them again.`,
+      };
+    }
+    if (e.spent === "used") return refuse("that confirmationCode has already been used by a call that was answered, and each one works once");
     if (e.spent === "superseded") return refuse("that confirmationCode was replaced by a newer one for the same call");
-    if (e.spent === "withdrawn") return refuse("that confirmationCode was withdrawn, because this app has since answered a confirmation prompt for the same call");
+    if (e.spent === "withdrawn") return refuse("that confirmationCode was withdrawn, because the app has since been sent a confirmation prompt for the same call");
+    if (e.spent === "stopped") return refuse("that confirmationCode was withdrawn when the call using it was stopped");
     if (e.spent === "changed") return refuse("that confirmationCode stopped working when what it described changed");
     if (at > e.expiresAt) return refuse(`that confirmationCode expired; each one lasts ${CODE_TTL_MS / 60_000} minutes`);
     for (const k of USER_CHOICES[tool] ?? []) {
@@ -120,22 +187,36 @@ export class ConfirmationCodes {
    * Spend the code, or say why not. Called with the write lease held and
    * `told` read under it, so nothing another session writes can land between
    * this and the run. Null `told`: there is no longer anything to ask about.
+   * The caller sends the call next, with nothing awaited in between, and
+   * reports what came of it to `settle`.
    */
   redeem(tool: string, args: Record<string, unknown>, code: string, told: Told | null, at: number): CodeRefusal | null {
     const refusal = this.problem(tool, args, code, at);
     if (refusal) return refusal;
     const e = this.codes.get(code)!;
-    if (!told || toldKey(told) !== e.told) {
+    const changed = changedSince(e.told, told);
+    if (changed) {
       e.spent = "changed";
       return {
-        why: told
-          ? `what the user was to be asked about has changed since. It would now be: ${told.message}`
-          : "what the user was to be asked about is no longer there",
+        why: changed,
         next: `The code is spent. To ask again, call ${tool} without a code and put what it returns to the user.`,
       };
     }
-    e.spent = "used";
+    e.spent = "sent";
     return null;
+  }
+
+  /**
+   * What became of the call a code was spent on: `error` absent for a result.
+   * An answer from After Effects, good or bad, was reported, so the code is
+   * used. A failure proven to have sent nothing gives it back. Anything else,
+   * or an answer nobody was left to receive (`delivered` false), stays `sent`.
+   */
+  settle(code: string, delivered: boolean, error?: unknown): void {
+    const e = this.codes.get(code);
+    if (e?.spent !== "sent") return;
+    if (error !== undefined && provesUnsent(error)) e.spent = delivered ? undefined : "stopped";
+    else if (delivered && (error === undefined || (error instanceof AeError && !error.unreadable))) e.spent = "used";
   }
 
   /** Stop any live code for this call from working. */
