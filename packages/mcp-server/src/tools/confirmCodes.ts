@@ -52,7 +52,7 @@ const USER_CHOICES: Readonly<Record<string, readonly string[]>> = { revert_comp:
 /** Which project is open: its path, and the document id in its metadata. Either may be unknown. */
 export type ProjectId = { path: string | null; docId: string | null };
 
-/** What the user is to be told: the sentence, any exact set behind it, and the project it is about. */
+/** What the user is to be told, what of it has to stay true (`state`, else the sentence itself), and the project it is about. */
 export type Told = { message: string; state?: string; project?: ProjectId };
 
 /**
@@ -121,7 +121,9 @@ function sameProject(was: ProjectId | undefined, now: ProjectId | undefined): bo
 export function changedSince(was: Told, now: Told | null): string | null {
   if (!now) return "what the user was asked about no longer holds";
   if (!sameProject(was.project, now.project)) {
-    if (was.project?.path === null && now.project && now.project.path !== null) {
+    // Two known ids that differ are two documents: a first save keeps its id.
+    const idsDiffer = was.project?.docId != null && now.project?.docId != null && was.project.docId !== now.project.docId;
+    if (!idsDiffer && was.project?.path === null && now.project && now.project.path !== null) {
       return (
         "the project had never been saved when the user was asked, and the one open now has a file. Either it was saved for the " +
         "first time or another project was opened, and the server cannot tell which"
@@ -129,7 +131,7 @@ export function changedSince(was: Told, now: Told | null): string | null {
     }
     return "a different project is open than when the user was asked (or it was saved under another name since)";
   }
-  if (was.message === now.message && was.state === now.state) return null;
+  if ((was.state ?? was.message) === (now.state ?? now.message)) return null;
   return was.message === now.message
     ? "what the user was asked about has changed since, though it reads the same"
     : `what the user was asked about has changed since. The question would now be: ${now.message}`;

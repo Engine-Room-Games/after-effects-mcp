@@ -124,7 +124,11 @@ async function readComps(read: ReadOp): Promise<Comps> {
   return new Map((Array.isArray(list) ? (list as Record<string, unknown>[]) : []).map((c) => [c.id, c]));
 }
 
-/** A comp by name, and, only when another comp has the same name, by what tells them apart. */
+/**
+ * A comp by name, and, only when another comp has the same name, by what tells
+ * them apart. For the reader only: it moves when the *other* comp is deleted
+ * or renamed, so nothing is ever bound to it (`ConfirmPrompt.state`).
+ */
 function compText(comp: Record<string, unknown>, comps: Comps): string {
   const same = [...comps.values()].filter((c) => c.name === comp.name && c.id !== comp.id).length;
   if (same === 0) return `the comp ${quoted(comp.name)}`;
@@ -135,15 +139,23 @@ function compText(comp: Record<string, unknown>, comps: Comps): string {
   return `the comp ${quoted(comp.name)} (one of ${same + 1} with that name: ${facts.join(", ")})`;
 }
 
-/** True when `revert_comp` will refuse until `compId` confirms a comp renamed since its checkpoint (checkpoint.jsx). */
-function needsCompId(args: Record<string, unknown>, cp: Record<string, unknown>, nameNow: unknown): boolean {
-  return args.compId === undefined && nameNow !== undefined && cp.compName !== undefined && nameNow !== cp.compName;
+/**
+ * True when `revert_comp` refuses as the project stands (checkpoint.jsx): a
+ * comp renamed since its checkpoint, until `compId` confirms it, or a `compId`
+ * that is not the checkpoint's comp under a new id.
+ */
+function revertRefused(args: Record<string, unknown>, cp: Record<string, unknown>, nameNow: unknown, comps: Comps): boolean {
+  if (nameNow === undefined || cp.compName === undefined) return false;
+  if (args.compId === undefined) return nameNow !== cp.compName;
+  if (args.compId === cp.compId) return false;
+  return nameNow !== cp.compName || (cp.originMissing !== true && comps.get(cp.compId)?.name === cp.compName);
 }
 
-function describeStep(s: BatchStep, names: Names): string {
+/** One step in words. `plain` leaves out what only tells same-named comps apart. */
+function describeStep(s: BatchStep, names: Names, plain = false): string {
   const comp = (id: unknown) => {
     const c = names.comps.get(id);
-    return c ? compText(c, names.comps) : `comp ${String(id)}, which is not in the project now`;
+    return c ? (plain ? `the comp ${quoted(c.name)}` : compText(c, names.comps)) : `comp ${String(id)}, which is not in the project now`;
   };
   if (s.op === "delete_comp") {
     const also = [s.args.force === true ? "the precomp layers that use it" : "", s.args.purgeUnusedSolids === true ? "the solids only it used" : ""];
@@ -152,13 +164,17 @@ function describeStep(s: BatchStep, names: Names): string {
   if (s.op === "revert_comp") {
     const cp = names.checkpoints.get(s.args.checkpointId);
     if (!cp) return `revert a comp to checkpoint ${String(s.args.checkpointId)}, which is not in the project now`;
+    if (cp.unreadable === true) return `revert a comp to checkpoint ${String(s.args.checkpointId)}, whose record is damaged, so this step will fail`;
     const id = s.args.compId ?? cp.compId;
     return (
       `revert ${comp(id)} to ${checkpointText(cp)}` +
       (s.args.saveCurrent === true ? ", saving its current state first" : "") +
       (s.args.keepCheckpoint === false ? ", then delete that checkpoint" : "") +
-      (needsCompId(s.args, cp, names.comps.get(id)?.name)
-        ? ` (this step will fail without compId, because the comp was called ${quoted(cp.compName)} at the checkpoint)`
+      // "May": an earlier step can rename the comp.
+      (revertRefused(s.args, cp, names.comps.get(id)?.name, names.comps)
+        ? s.args.compId === undefined
+          ? ` (this step may fail without compId, because the comp was called ${quoted(cp.compName)} at the checkpoint)`
+          : ` (this step may fail, because the checkpoint was taken of another comp, ${quoted(cp.compName)})`
         : "")
     );
   }
@@ -217,7 +233,10 @@ export type ConfirmPrompt = {
    * other MCP write can land between this read and the write.
    */
   verify?: (read: ReadOp) => Promise<string | null>;
-  /** The exact set `message` only summarises. What was agreed to is bound to it. */
+  /**
+   * What was agreed to, in full, where `message` summarises it or adds detail
+   * that may change without changing the answer. Compared instead of `message`.
+   */
   state?: string;
   /** The project that was open when the question was made. */
   project?: ProjectId;
@@ -304,16 +323,20 @@ async function question(name: string, args: Record<string, unknown>, read: ReadO
         `${shown.join("; ")}${more}. Declining runs none of it.`,
       requestedSchema: NO_FIELDS,
       // Ten steps are shown and all of them are held to.
-      state: described.join("\n"),
+      state: steps.map((s) => `${s.path}: ${describeStep(s, names, true)}`).join("\n"),
     };
   }
   if (name === "delete_comp") {
     const comp = (await read("get_comp", { compId: args.compId })) as Record<string, unknown> | null;
     const label = comp && comp.name !== undefined ? compText(comp, await readComps(read)) : `comp ${String(args.compId)}`;
-    let message = `Delete ${label}?`;
+    let message = "";
     if (args.force === true) message += " Any precomp layers that use it in other comps are deleted with it.";
     if (args.purgeUnusedSolids === true) message += " Solids only this comp used are removed too.";
-    return { message: `${message} ${UNDO_NOTE}`, requestedSchema: NO_FIELDS };
+    return {
+      message: `Delete ${label}?${message} ${UNDO_NOTE}`,
+      requestedSchema: NO_FIELDS,
+      state: `delete ${String(comp?.name)}`, // the id and the options are in the arguments
+    };
   }
 
   if (name === "purge_unused_footage") {
@@ -347,12 +370,8 @@ async function question(name: string, args: Record<string, unknown>, read: ReadO
     const shown = items.slice(0, 5).map((i) => quoted(i.name));
     const more = count > shown.length ? ` and ${count - shown.length} more` : "";
     const list = shown.length > 0 ? ` (${shown.join(", ")}${more})` : "";
-    return {
-      message: `Remove ${count} unused ${what}${count === 1 ? "" : "s"}${where}${list}? No comp uses them. ${UNDO_NOTE}`,
-      requestedSchema: NO_FIELDS,
-      verify,
-      state: approved,
-    };
+    const message = `Remove ${count} unused ${what}${count === 1 ? "" : "s"}${where}${list}? No comp uses them. ${UNDO_NOTE}`;
+    return { message, requestedSchema: NO_FIELDS, verify, state: `${message}\n${approved}` };
   }
 
   if (name === "revert_comp") {
@@ -366,13 +385,14 @@ async function question(name: string, args: Record<string, unknown>, read: ReadO
     if (cp.unreadable === true || (args.compId === undefined && cp.originMissing === true)) return null;
     const target = (await read("get_comp", { compId: args.compId ?? cp.compId })) as Record<string, unknown> | null;
     const now = target?.name !== undefined ? target.name : cp.compName;
-    if (needsCompId(args, cp, now)) {
-      // Refused by the tool too, saying to pass compId: a yes here would be
-      // wasted. Unless the old name comes back first, when it would run unasked.
+    const comps = await readComps(read);
+    if (revertRefused(args, cp, now, comps)) {
+      // Refused by the tool too, saying what to pass: a yes here would be
+      // wasted. Unless a rename lands first, when it would run unasked.
       const verify = async (read: ReadOp): Promise<string | null> => {
         const again = await question(name, args, read);
         return again && again.ask !== false
-          ? "the comp was renamed while this waited, and the user was never asked. Call it again to ask them"
+          ? "a comp was renamed while this waited, and the user was never asked. Call it again to ask them"
           : null;
       };
       return { ask: false, message: "", requestedSchema: NO_FIELDS, verify };
@@ -381,8 +401,9 @@ async function question(name: string, args: Record<string, unknown>, read: ReadO
     const spent = args.keepCheckpoint === false ? " The checkpoint itself is deleted afterwards." : "";
     return {
       message:
-        `Revert ${target?.name !== undefined ? compText(target, await readComps(read)) : "this comp"} to ${checkpointText(cp)}?${renamed} ` +
+        `Revert ${target?.name !== undefined ? compText(target, comps) : "this comp"} to ${checkpointText(cp)}?${renamed} ` +
         `Every layer in it is replaced by the checkpoint's; changes made since are lost unless saved first.${spent}`,
+      state: `revert ${String(now)} to ${checkpointText(cp)} of ${String(cp.compName)}`,
       requestedSchema: {
         type: "object",
         properties: {

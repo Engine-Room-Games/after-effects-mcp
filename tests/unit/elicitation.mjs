@@ -81,9 +81,10 @@ const bridge = http.createServer((req, res) => {
     let result = { ok: true, op };
     if (op === "get_comp" && slowRead) await new Promise((r) => setTimeout(r, 800));
     const comps = [
-      { id: 10, name: compName, width: 1920, height: 1080, duration: 5, numLayers: 3 },
+      { id: 10, name: compName, width: 1920, height: 1080, duration: 5, numLayers: 3, ...edits },
       { id: 11, name: otherName, width: 1080, height: 1920, duration: 12.5, numLayers: 1 },
-    ];
+    ].filter((c) => !deleted.has(c.id));
+    if (trackDeletes && op === "delete_comp") deleted.add(args.compId);
     if (op === "get_comp") result = comps.find((c) => c.id === args.compId) ?? { id: args.compId, name: compName };
     if (op === "list_comps") result = comps;
     if (chunked && op === "run_batch") result = { jobId: "job-1", async: true, total: args.ops.length, chunkSize: 25, driver: "server" };
@@ -118,6 +119,10 @@ const fates = {};
 let slowNth = null;
 let compName = "Hero Title";
 let otherName = "Lower Third";
+/** Changes to comp 10 that leave its name alone, and the comps deleted while `trackDeletes` is on. */
+let edits = {};
+const deleted = new Set();
+let trackDeletes = false;
 /** Moves one unused solid's id, leaving its name and the count as they were. */
 let purgeIdShift = 0;
 let noCheckpoints = false;
@@ -1072,18 +1077,107 @@ await check("revert: a damaged checkpoint is left to the tool's own refusal", as
 });
 
 await check("revert: compId decides which comp is asked about, not the checkpoint's record", async () => {
-  seen.length = 0;
+  // The same comp under a new id: 11 has the recorded name, and 10 no longer does.
+  compName = "Client Final";
+  otherName = "Hero Title";
   const first = text(await call(plain, "revert_comp", { checkpointId: 50, compId: 11 }));
-  assert.match(first, /Revert the comp "Lower Third" to checkpoint/);
   const inBatch = text(await call(plain, "run_batch", { ops: [{ op: "revert_comp", args: { checkpointId: 50, compId: 11 } }] }));
-  assert.match(inBatch, /revert the comp "Lower Third" to checkpoint/);
+  compName = "Hero Title";
+  otherName = "Lower Third";
+  assert.match(first, /Revert the comp "Hero Title" to checkpoint/);
+  assert.match(inBatch, /revert the comp "Hero Title" to checkpoint "before easing", saved 2026-10-30 10:00\./);
+});
+
+await check("revert: another comp's compId is not asked about; the tool's own refusal is the answer", async () => {
+  reply = { action: "accept", content: {} };
+  // Another name, whether or not the recorded comp kept its own; or the recorded name while that comp still has it.
+  for (const [recorded, name] of [["Hero Title", "Lower Third"], ["Client Final", "Lower Third"], ["Hero Title", "Hero Title"]]) {
+    compName = recorded;
+    otherName = name;
+    for (const c of [plain, asked]) {
+      prompts.length = 0;
+      seen.length = 0;
+      const res = await call(c, "revert_comp", { checkpointId: 50, compId: 11 });
+      assert.equal(prompts.length, 0, name);
+      assert.doesNotMatch(text(res), /has not run yet/, name);
+      assert.deepEqual(writes().map((s) => s.op), ["revert_comp"]);
+    }
+  }
+  compName = "Hero Title";
+  otherName = "Lower Third";
+});
+
+await check("twins: a yes to each of two same-named comps runs both, by code and by prompt", async () => {
+  otherName = compName;
+  trackDeletes = true;
+  const codes = {};
+  for (const compId of [10, 11]) codes[compId] = codeIn(await call(plain, "delete_comp", { compId }), "delete_comp");
+  for (const compId of [10, 11]) {
+    const res = await call(plain, "delete_comp", { compId, confirmationCode: codes[compId] });
+    assert.equal(res.isError, undefined, `comp ${compId}: ${text(res)}`);
+  }
+  deleted.clear();
+  prompts.length = 0;
+  // The twin goes while the prompt for this one is open.
+  reply = () => { deleted.add(11); return { action: "accept", content: {} }; };
+  const res = await call(asked, "delete_comp", { compId: 10 });
+  assert.match(prompts[0].message, /one of 2/);
+  assert.equal(res.isError, undefined, text(res));
+  deleted.clear();
+  trackDeletes = false;
+  otherName = "Lower Third";
+  reply = { action: "accept", content: {} };
+});
+
+await check("twins: renaming the other, or resizing, retiming or adding layers to this one, does not refuse a yes", async () => {
+  const change = () => { otherName = "Renamed"; edits = { width: 100, duration: 1, numLayers: 9 }; };
+  const undo = () => { otherName = compName; edits = {}; };
+  for (const [name, args, answers] of [
+    ["delete_comp", { compId: 10 }, {}],
+    ["revert_comp", { checkpointId: 50 }, { saveCurrent: false }],
+    ["run_batch", { ops: [{ op: "delete_comp", args: { compId: 10 } }, { op: "revert_comp", args: { checkpointId: 50 } }] }, {}],
+  ]) {
+    undo();
+    const first = await call(plain, name, args);
+    assert.match(text(first), /one of 2/);
+    change();
+    const byCode = await call(plain, name, { ...args, ...answers, confirmationCode: codeIn(first, name) });
+    assert.equal(byCode.isError, undefined, text(byCode));
+    undo();
+    reply = () => { change(); return { action: "accept", content: {} }; };
+    const byPrompt = await call(asked, name, args);
+    assert.equal(byPrompt.isError, undefined, text(byPrompt));
+  }
+  otherName = "Lower Third";
+  edits = {};
+  reply = { action: "accept", content: {} };
+});
+
+await check("batch: a damaged checkpoint is called that", async () => {
+  damagedCheckpoint = true;
+  const said = text(await call(plain, "run_batch", { ops: [{ op: "revert_comp", args: { checkpointId: 50 } }] }));
+  damagedCheckpoint = false;
+  assert.match(said, /checkpoint 50, whose record is damaged, so this step will fail/);
+  assert.doesNotMatch(said, /undefined/);
+});
+
+await check("another unsaved project replaced by a saved one with its own id is not called a first save", async () => {
+  const here = project;
+  project = { path: null, docId: "a" };
+  const code = codeIn(await call(plain, "delete_comp", { compId: 10 }), "delete_comp");
+  project = { path: "/p/a.aep", docId: "b" };
+  seen.length = 0;
+  const res = await call(plain, "delete_comp", { compId: 10, confirmationCode: code });
+  project = here;
+  assertRanNothing(res, /a different project is open/);
+  assert.doesNotMatch(text(res), /cannot tell which/);
 });
 
 await check("two comps with one name are told apart, and only then", async () => {
   const ask = async (name, args) => text(await call(plain, name, args));
   const calls = (compId) => [
     ["delete_comp", { compId }],
-    ["revert_comp", { checkpointId: 50, compId }],
+    ...(compId === 10 ? [["revert_comp", { checkpointId: 50, compId }]] : []),
     ["run_batch", { ops: [{ op: "delete_comp", args: { compId } }] }],
   ];
   for (const [name, args] of calls(10)) assert.doesNotMatch(await ask(name, args), /one of 2|id 10|1920x1080/, name);
@@ -1103,7 +1197,7 @@ await check("batch: each step says everything it throws away or keeps", async ()
   compName = "Client Final";
   const renamed = text(await call(plain, "run_batch", { ops: [{ op: "revert_comp", args: { checkpointId: 50 } }] }));
   compName = "Hero Title";
-  assert.match(renamed, /this step will fail without compId, because the comp was called "Hero Title"/);
+  assert.match(renamed, /this step may fail without compId, because the comp was called "Hero Title"/);
 });
 
 await check("saving: an ordinary save and a first save keep the code; a first save with no id says why not", async () => {

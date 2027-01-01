@@ -688,7 +688,9 @@ and an SDK client with and without the capability.
   differs, since with a `compId` the tool goes ahead on a renamed comp. Without
   one the tool refuses a renamed comp, so nobody is asked and that refusal is
   the answer. A comp that shares its name with another is also given its id,
-  size, duration and layer count. A
+  size, duration and layer count. That detail is for the reader and never part
+  of what is compared (`state`): deleting one twin would otherwise spend the
+  yes already given for the other. A
   pre-read (`get_comp`, `list_comps`, `list_checkpoints`, `_live_probe`, a
   `dryRun` purge) is a read: no undo step. A pre-read
   that fails is answered like the forward would be (`bridgeFailure`), except a
