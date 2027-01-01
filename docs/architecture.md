@@ -550,17 +550,56 @@ would otherwise grow it without limit.
 
 ## Confirmations through elicitation (issue #245)
 
-`delete_comp`, `purge_unused_footage` and `revert_comp` ask the person before
-they run — through MCP elicitation, and only when the client's capabilities
-carry `elicitation.form` (the SDK normalises a bare `elicitation: {}` to that).
-Everything is in `tools/confirm.ts`; `server.ts` calls it after the panel gate.
+`delete_comp`, `purge_unused_footage` and `revert_comp` need the person's yes
+before they run — through MCP elicitation when the client's capabilities carry
+`elicitation.form` (the SDK normalises a bare `elicitation: {}` to that), and
+through the agent, with a one-time code, when they do not (issue #313).
+The question is in `tools/confirm.ts` and the codes in `tools/confirmCodes.ts`;
+`server.ts` calls them after the panel gate.
 `tests/unit/elicitation.mjs` holds every rule below against the real server
 and an SDK client with and without the capability.
 
-- **A client without the capability is unchanged, byte for byte.** No prompt,
-  no pre-read, no extra argument, no wait, the plain `acquire`. A client that
-  advertised it but answers "method not found" (or the SDK refuses for want of
-  the capability) also gets today's behaviour, logged to stderr: refusing
+- **A client that cannot show a prompt is asked through the agent.** Until #313
+  such a client ran the call at once; in a live test the Claude desktop app's
+  Chat tab deleted a comp with no question. That tab's connection declares no
+  elicitation (read from the code of app 20.12914.0; not captured on the wire).
+  Now the first call is an error, "has not run yet", with the question and a
+  code; the same call with `confirmationCode` runs.
+  - *It is not proof.* The server cannot see the chat, so an agent can send the
+    code straight back. The point is that skipping the question becomes a
+    deliberate act against a written instruction. No message claims more.
+  - *One code, one run.* Random, in memory, 10 minutes, bound to the tool and a
+    digest of its parsed arguments, with documented defaults dropped so that
+    `force: false` and no `force` are one call. Asking again replaces the
+    earlier code, so one yes cannot run twice.
+  - *Checked where nothing can slip in between.* A hopeless code is refused
+    before queueing; the real check (`redeem`) is under the full write lease,
+    against the question rebuilt there. A changed comp name, purge id set,
+    checkpoint or open project spends the code and runs nothing. A failed read
+    keeps it, and a Stop withdraws it.
+  - *A sent call with no answer is not "nothing was changed".* A code is marked
+    `sent` at the forward and settled by the answer. After a timeout, a reset or
+    a Stop mid-run it stays `sent`, and presenting it again says to read the
+    project back. It is given back only where `provesUnsent` holds.
+    `BridgeUnreachableError` alone is not proof (any unrecognised fetch failure
+    becomes one, and a desk relay loses the cause), so a refused connection
+    relayed by the front desk counts as unknown.
+  - *`saveCurrent` is the exception to "exact arguments".* It is the user's
+    answer, which the prompt collects as a field, so a revert's code leaves it
+    out of the digest and instead refuses a call that does not state it.
+  - *It never reaches After Effects.* `splitConfirmationCode` removes it right
+    after validation, whatever the client or setting, and `batchSteps.ts`
+    refuses it on a step at any depth.
+  - *It never outranks a prompt.* With `elicitation.form` the prompt is always
+    sent and a code ignored; anything a prompt comes to also withdraws the
+    live code for that call.
+  - *The words "client does not support form elicitation" are load-bearing.* The
+    desktop app matches them in a failed call from a Code session on its shared
+    connection and gives that session one that can prompt. Seen in its code, not
+    tested live; a miss costs the prompt, not the protection.
+- **"Method not found" is the only other way to have no prompt.** A client that
+  advertised elicitation but answers that (or the SDK refuses for want of
+  the capability) gets the code too, logged to stderr: refusing
   there would make the tool unusable on that client for good. That is the
   *only* fallback (`cannotElicit`) — any other prompt failure may be a person
   who said no (an accept whose content failed the SDK's schema check, a client
@@ -575,8 +614,34 @@ and an SDK client with and without the capability.
   timeout set a minute above it, so a client that answers with the
   request-timeout code is a failed prompt, never "nobody answered"), a failed prompt and the tool call being cancelled all return
   `isError` with "was not run … Nothing in the After Effects project was
-  changed". Not routed through `fail()`: it is the person's answer, and no
-  journal entry applies to it.
+  changed". Not routed through `fail()`: the confirmation did not end in a
+  yes, which is not a fault of the tool, and no journal entry applies to it.
+- **A "decline" is the client's word, not proof of a person's (issue #313).**
+  The spec defines `decline` as the user explicitly saying no, but the Claude
+  Agent SDK documents that with no `onElicitation` callback "unhandled
+  elicitation requests are declined automatically", and Claude Code
+  advertises `elicitation.form` all the same. Measured with Claude Code 2.1.358
+  under the SDK, no callback set: `{"action":"decline"}` 2 ms after the
+  request, nothing shown. A host may send `cancel` for the same reason. So the
+  refusal reports the action and the time it took, says the two cases cannot be
+  told apart, and sends the agent to ask the user (`afterDecline`). The
+  spec's `cancel` is a dismissal without a choice, so its text never calls it
+  the user's answer. A timeout
+  and a failed prompt get their own advice (`afterTimeout`, `afterFailure`): the
+  user may be away, or may have accepted with content that failed the schema
+  check, so neither is called an answer and neither offers the switch below. All
+  three allow the call again when the user asks for it. The server never runs
+  the op on that basis, however fast the answer: an instant decline can also be
+  a hook or policy the user set up to say no. Nor does a decline hand out a
+  code: that would let the agent turn a real no into a yes.
+- **`AE_MCP_SKIP_CONFIRM` is the way out, and it is meant for the user.** No tool
+  sets it, and the refusal tells the agent to leave it to them, but nothing
+  stops an agent that can edit the server's configuration. With it on, the three run at once on every client, which is what anything
+  unattended needs (the live driver sets it). The refusal suggests updating the
+  app first: the Code tab of app 20.12914.0 did show the prompt. It is read once at
+  startup by `skipConfirm`, which counts only `1`/`true`/`yes`/`on`: the tool
+  switches read an unrecognised value as on because on is their safe side, and
+  here off is. The `.mcpb` exposes it as a checkbox.
 - **The lease is taken in two halves, and that is the choice.** Before the
   prompt the call takes only this session's own place in line
   (`SessionLine.reserve` — the per-session `WriteQueue`); after the answer it
@@ -599,18 +664,35 @@ and an SDK client with and without the capability.
   Reads take no lease and are never held. With no front desk, the per-session
   queue *is* the whole lock, and the one held is this process's.
 - **What was approved is what runs.** Another session (or the person in After
-  Effects) can still change the project during the prompt. `delete_comp` and
-  `revert_comp` re-resolve their target when they run, so a stale prompt costs
-  a refusal. `purge_unused_footage` removes whatever is unused at the time, not
-  a list — so the prompt's `verify` re-reads the dry run under the full lease
+  Effects) can still change the project during the prompt, so the question is
+  rebuilt under the full lease (`verify`) and the call refused unless it is the
+  same question about the same open project. Item ids are small numbers that
+  repeat between projects, so an id and a name are not enough; `_live_probe`
+  gives the path and the XMP document id. An ordinary save changes neither, and
+  a first save keeps the id. A Save As changes both, so it refuses like another
+  project; so does a first save of a project that had no id, in words of its own. `purge_unused_footage`
+  removes whatever is unused at the time, not
+  a list — so its `verify` also re-reads the dry run
   and refuses, nothing changed, unless it is the same item ids. That holds
   when the first dry run found nothing too: nobody is asked (`ask: false`),
   but the empty set is still re-checked, or whatever became unused meanwhile
   would be purged unasked. Done on the
   server, not as a new panel argument, because the panel does not update
   itself.
-- **The prompt names its subject.** A pre-read (`get_comp`,
-  `list_checkpoints`, a `dryRun` purge) is a read: no undo step. A pre-read
+- **A Stop is honoured up to the forward.** The re-read can wait minutes on a
+  busy After Effects, and nothing listens for the cancel meanwhile, so
+  `server.ts` asks once more right before sending. After that the call is After
+  Effects' to finish.
+- **The prompt names its subject.** For `revert_comp` that is the comp it will
+  overwrite, by its name now; the checkpoint's recorded name is added when it
+  differs, since with a `compId` the tool goes ahead on a renamed comp. Without
+  one the tool refuses a renamed comp, so nobody is asked and that refusal is
+  the answer. A comp that shares its name with another is also given its id,
+  size, duration and layer count. That detail is for the reader and never part
+  of what is compared (`state`): deleting one twin would otherwise spend the
+  yes already given for the other. A
+  pre-read (`get_comp`, `list_comps`, `list_checkpoints`, `_live_probe`, a
+  `dryRun` purge) is a read: no undo step. A pre-read
   that fails is answered like the forward would be (`bridgeFailure`), except a
   timeout: the bridge's sentence says the op may still land, true of a write
   and false here, so `preReadFailureMessage` says no change was sent. Nothing
@@ -623,9 +705,10 @@ and an SDK client with and without the capability.
 - **A batch asks once, up front.** Otherwise wrapping `delete_comp` in a
   `run_batch` would be a way round the prompt. When any step, at any depth, is
   one of the three (a dry-run purge excepted), `run_batch` asks once before
-  anything runs, listing those steps by path; decline runs none of it. No
-  pre-read — a step can name a comp an earlier step creates — so the steps are
-  named by id, and a purge step says it removes whatever is unused when it
+  anything runs, listing those steps by path; decline runs none of it.
+  Comps and checkpoints are named from one `list_comps` and one
+  `list_checkpoints`, and every name is held to, not only the ten steps shown.
+  A purge step says it removes whatever is unused when it
   runs, since no list can be approved in advance. `run_jsx`, in or out of a
   batch, can do anything and is not asked about: this is a convenience for the
   person, not a security boundary, and the client's own tool approval is the

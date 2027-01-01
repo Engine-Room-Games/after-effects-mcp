@@ -1,7 +1,7 @@
 import { displayOp } from "./opNames.js";
 export class BridgeUnreachableError extends Error {
   constructor(public port: number, cause?: Error) {
-    super(BridgeUnreachableError.message(port, cause));
+    super(BridgeUnreachableError.message(port, cause), { cause });
     this.name = "BridgeUnreachableError";
   }
   static message(port: number, cause?: Error): string {
@@ -347,6 +347,34 @@ export function isUnsentError(e: unknown, depth = 0): boolean {
 }
 
 /**
+ * True only when a failed bridge call is *proven* never to have reached After
+ * Effects: refused here before sending, refused by the panel's token check or
+ * by the front desk, or a connection that was never made. Everything else may
+ * have run. `BridgeUnreachableError` alone is not proof — it is also what an
+ * unrecognised fetch failure becomes, and one relayed by the front desk has
+ * lost its cause — so its cause is asked. Decides whether a confirmation code
+ * survives a failed call (tools/confirmCodes.ts); `runOp`'s re-send has its
+ * own rule.
+ */
+export function provesUnsent(e: unknown): boolean {
+  if (e instanceof WriteQueueWaitError || e instanceof WriteQueueFullError || e instanceof WriteQueueCancelledError) return true;
+  if (e instanceof BridgeAuthError || e instanceof DeskRefusedError) return true;
+  if (!(e instanceof BridgeUnreachableError)) return false;
+  for (let c: unknown = e.cause, i = 0; c && typeof c === "object" && i < 4; c = (c as { cause?: unknown }).cause, i++) {
+    if ((c as { code?: unknown }).code === "ECONNREFUSED") return true;
+  }
+  return isUnsentError(e.cause);
+}
+
+/** The front desk answered with a refusal status: the call never reached After Effects. */
+export class DeskRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DeskRefusedError";
+  }
+}
+
+/**
  * True when a `fetch` rejection came from an AbortSignal timeout rather than a
  * refused or dropped connection.
  *
@@ -400,7 +428,9 @@ export class AeError extends Error {
     public stack_?: string,
     public line?: number,
     public code?: string,
-    public source?: AeSourceInfo
+    public source?: AeSourceInfo,
+    /** The panel's answer could not be read, so it says nothing about whether the op ran. */
+    public unreadable = false
   ) {
     super(message);
     this.name = "AeError";

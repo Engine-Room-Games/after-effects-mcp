@@ -52,6 +52,35 @@ shows the form for each app (VS Code, Codex, Claude Code and the rest). In an
 In Codex it's `AE_MCP_OP_TIMEOUT_MS = "600000"` under `[mcp_servers.after-effects.env]`;
 in Claude Code, re-add the server with `--env AE_MCP_OP_TIMEOUT_MS=600000`.
 
+## Deleting a comp is always declined
+
+Deleting a comp, purging unused footage and reverting a comp need your yes first.
+If your app can show the question, it does; if it can't, your assistant asks you
+in the chat. Some apps say they can show it and then answer "no"
+themselves without showing you anything, so the request is refused every time.
+The tools can't tell that from you saying no, so they never go ahead on their own.
+
+If you never see the question, update the app first; a newer version may show
+it. If that doesn't help,
+you can turn the question off: set `AE_MCP_SKIP_CONFIRM` to `1` in the server's
+environment, in the same place as the setting above, and restart the app. In
+the Claude Desktop extension it's the *Don't ask before deleting comps* checkbox.
+From then on those three run without any question, in the app or in the chat, so
+leave it alone if you do get asked. Deleting a comp
+and purging footage can still be undone with Edit > Undo. Reverting a comp may
+not be: it can be spread over several undo steps, so don't count on Cmd/Ctrl+Z.
+Ask your assistant to save the comp's current state when it reverts, and go back
+by reverting to that.
+
+## A script or automation stops at "has not run yet"
+
+If you drive these tools with nobody watching, deleting a comp, purging footage
+or reverting now waits for a yes that never comes. Set `AE_MCP_SKIP_CONFIRM` to
+`1` as described above and they run without asking.
+
+When your assistant asks you in the chat, the tools are relying on it to do so:
+they make it stop and tell it to ask, but they can't check that it did.
+
 ## The issue notebook
 
 These tools have rough edges. When your assistant hits one and works out a way

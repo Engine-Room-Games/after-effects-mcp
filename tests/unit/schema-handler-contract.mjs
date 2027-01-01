@@ -110,6 +110,11 @@ const SERVER_READERS = {
   // `detail` is applied by the server's summariser, not the panel (the panel
   // does not update itself — see style/summary.ts).
   get_house_style: { branch: true, files: ["style/summary.ts"], ops: ["get_house_style"] },
+  // `confirmationCode` is taken off by the server (issue #313); the rest is AE's.
+  delete_comp: { fns: ["splitConfirmationCode"], files: ["tools/confirmCodes.ts"], ops: ["delete_comp"] },
+  purge_unused_footage: { fns: ["splitConfirmationCode"], files: ["tools/confirmCodes.ts"], ops: ["purge_unused_footage"] },
+  revert_comp: { fns: ["splitConfirmationCode"], files: ["tools/confirmCodes.ts"], ops: ["revert_comp"] },
+  run_batch: { fns: ["splitConfirmationCode"], files: ["tools/confirmCodes.ts"], ops: ["run_batch"] },
   await_job: { branch: true, files: ["jobs/manager.ts"] },
   get_job: { branch: true, files: ["jobs/manager.ts"] },
   cancel_job: { branch: true, files: ["jobs/manager.ts", "render/aerender.ts"] },

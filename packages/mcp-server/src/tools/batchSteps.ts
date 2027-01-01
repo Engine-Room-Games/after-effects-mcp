@@ -93,6 +93,16 @@ export function prepareBatchSteps(
         problems.push({ path, op, problem: refusal });
         return { op, args: step.args };
       }
+      // Taken only on the call itself: a batch is asked about once, as a whole,
+      // and its steps go to After Effects without passing that check again.
+      if (step.args !== null && typeof step.args === "object" && Object.hasOwn(step.args, "confirmationCode")) {
+        problems.push({
+          path,
+          op,
+          problem: "confirmationCode is never given on a step. Leave it out; a batch is confirmed once, by the code on the run_batch call itself",
+        });
+        return { op, args: step.args };
+      }
       const schema = (schemas.StrictOpSchemas as Record<string, { safeParse(v: unknown): any }>)[op];
       const parsed = schema.safeParse(step.args ?? {});
       if (!parsed.success) {

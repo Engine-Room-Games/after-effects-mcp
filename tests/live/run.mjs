@@ -139,6 +139,9 @@ function sanitizedEnv(scratchRoot) {
   // would hide tools and make every fixture that needs them fail confusingly.
   delete env.AE_MCP_READ_ONLY;
   delete env.AE_MCP_DISABLE_RUN_JSX;
+  // Scripted, with nobody to ask: without this, revert_comp and the others
+  // answer "has not run yet" (issue #313). The project is the run's own scratch.
+  env.AE_MCP_SKIP_CONFIRM = "1";
   return env;
 }
 
