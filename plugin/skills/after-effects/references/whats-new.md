@@ -68,6 +68,18 @@ only quitting and reopening After Effects will.
   `eval`, an alias of `app`, or the script's own `app.project.save()` — the
   result carries `projectSaved` and a `projectSavedNote`, and an error carries
   the same note. File > Revert now goes back to that state.
+- **Deleting a comp, purging footage and reverting a comp no longer run unasked
+  in apps that cannot show a prompt.** In those apps, the Claude desktop app's
+  Chat tab among them, `delete_comp`, `purge_unused_footage`, `revert_comp` and a
+  `run_batch` containing one ran at once and nobody was asked. Now the first call
+  changes nothing: it answers "has not run yet" with the question and a one-time
+  `confirmationCode`. Ask the user in the chat, and only on their yes repeat the
+  call with the code; a revert also needs `saveCurrent` true or false, as they
+  chose. The server cannot check that you asked. **This changes every client
+  without prompts, scripts included:** something that runs unattended and
+  deletes, purges or reverts will stop at "has not run yet" until the user sets
+  `AE_MCP_SKIP_CONFIRM=1` in the server's configuration (issue #313).
+  supersedes: on clients without a confirmation prompt the calls run at once
 - **A "declined" confirmation may never have been shown; ask the user whether
   they saw it.** Some apps, the Claude desktop app's Code tab among those
   reported, answered the prompt on `delete_comp`, `purge_unused_footage` and
@@ -76,10 +88,10 @@ only quitting and reopening After Effects will.
   cannot be told apart. The call is still refused; make it again only if the
   user asks. A "cancel" the user did see is a prompt closed without choosing,
   and no answer in time is not a no; after a failed prompt, what the user wanted
-  is not known. A user whose app never shows the prompt can set
-  `AE_MCP_SKIP_CONFIRM=1` in the server's configuration and restart the app; the
-  three then run without asking, so it is theirs to decide. The default still
-  asks (issue #313).
+  is not known. If the app never shows the prompt, suggest updating it first; if
+  that does not help, the user can set `AE_MCP_SKIP_CONFIRM=1` in the server's
+  configuration and restart the app. The three then run without asking, so it is
+  theirs to decide. The default still asks (issue #313).
   supersedes: a declined prompt is the user's answer
 
 ## 0.6.1

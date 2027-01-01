@@ -54,6 +54,6 @@ Back to the [README](../README.md).
 These depend on your AI app supporting a newer part of MCP. Where it doesn't,
 everything still works; you just don't get the extra.
 
-- **Asking before destructive changes.** `delete_comp`, `purge_unused_footage` and `revert_comp` ask you to confirm first (and `revert_comp` offers to save the current state). Say no and nothing changes.
+- **A proper prompt before destructive changes.** `delete_comp`, `purge_unused_footage` and `revert_comp` need your yes (and `revert_comp` offers to save the current state). Apps that can show a prompt do; in the others your assistant is told to ask you in the chat before it goes ahead.
 - **A comp timeline you can look at.** In apps that support MCP Apps, `snapshot_comp` and `diff_comp` show the comp as layer bars over time, with the work area and markers — and after a change, which layers were added, changed or removed.
 - **Live project info.** The project summary and the active comp are offered as resources the app can subscribe to, so it hears when they change.

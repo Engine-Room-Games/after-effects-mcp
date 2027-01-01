@@ -21,13 +21,15 @@
  *
  * Three rules hold it together.
  *
- * 1. **Only when the client said it can answer.** `elicitation.form` in the
- *    client's capabilities (the SDK normalises the 2025-06-18 `elicitation: {}`
- *    to that). A client without it gets exactly today's behaviour: no prompt,
- *    no extra argument, no wait. A client that advertised it but answers
- *    "method not found" also gets today's behaviour, logged (`cannotElicit`
- *    trusts the JSON-RPC code from the wire, never the client's text);
- *    every other prompt failure is refused.
+ * 1. **The prompt where the client can show one, a question in chat where it
+ *    cannot.** `elicitation.form` in the client's capabilities (the SDK
+ *    normalises the 2025-06-18 `elicitation: {}` to that) means the prompt, and
+ *    then only the prompt decides. A client without it, or one that advertised
+ *    it and answers "method not found" (`cannotElicit` trusts the JSON-RPC code
+ *    from the wire, never the client's text), gets `askInChatMessage`: nothing
+ *    runs, and the agent is given a one-time code to send back once the user
+ *    has said yes (`confirmCodes.ts`, which also says what that cannot
+ *    guarantee). Every other prompt failure is refused, and no code is given.
  * 2. **No answer is not a yes.** Decline, cancel, no answer within
  *    `confirmTimeoutMs()`, a failed prompt and the tool call itself being
  *    cancelled all return an error that says the tool was not run and nothing
@@ -52,6 +54,7 @@
 
 import { BridgeTimeoutError } from "../util/errors.js";
 import { MAX_BATCH_DEPTH } from "./policy.js";
+import { CODE_TTL_MS, type Told } from "./confirmCodes.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { ElicitRequestFormParams, ElicitResult, ClientCapabilities } from "@modelcontextprotocol/sdk/types.js";
 import { queueWaitMs } from "../bridge/writeQueue.js";
@@ -69,7 +72,7 @@ export function mayAsk(name: string): boolean {
   return CONFIRMED_OPS.has(name) || name === "run_batch";
 }
 
-/** The user's own switch: never ask, as on a client without elicitation (issue #313). */
+/** The user's own switch: never ask, by prompt or in chat (issue #313). */
 export const SKIP_CONFIRM_ENV = "AE_MCP_SKIP_CONFIRM";
 
 /**
@@ -167,6 +170,8 @@ export type ConfirmPrompt = {
    * other MCP write can land between this read and the write.
    */
   verify?: (read: ReadOp) => Promise<string | null>;
+  /** The exact set `message` only summarises, for a confirmation code to be bound to. */
+  state?: string;
 };
 
 /** A read the prompt needs. Read-only, no lease. */
@@ -252,6 +257,7 @@ export async function buildPrompt(name: string, args: Record<string, unknown>, r
       message: `Remove ${count} unused ${what}${count === 1 ? "" : "s"}${where}${list}? No comp uses them. ${UNDO_NOTE}`,
       requestedSchema: NO_FIELDS,
       verify,
+      state: approved,
     };
   }
 
@@ -293,7 +299,9 @@ export type Elicit = (params: ElicitRequestFormParams, signal: AbortSignal, time
 
 export type ConfirmOutcome =
   | { proceed: true; args: Record<string, unknown> }
-  | { proceed: false; message: string };
+  /** The client turned out to have no prompt to show; the caller asks through the agent. */
+  | { proceed: false; cannotAsk: true }
+  | { proceed: false; cannotAsk?: undefined; message: string };
 
 /** The refusal, in words that cannot be read as a success. */
 export function notRunMessage(
@@ -330,8 +338,43 @@ function afterDecline(tool: string, action: "decline" | "cancel"): string {
     `Some apps answer this prompt themselves without ever showing it, and the server cannot tell that from ${theirs}. ` +
     `Tell the user it was not done and ask whether they saw a prompt; do not call ${tool} again or do the same thing another way unless they ask you to. ` +
     `${seen} If they did not, something answered for them. If that is a hook or policy they set up, leave it in place; ` +
-    `otherwise their app never shows the question, and they can turn these prompts off by setting ${SKIP_CONFIRM_ENV}=1 ` +
-    `in this server's configuration and restarting the app. That is the user's change to make, not yours.`
+    `otherwise suggest they update the app first, since a newer version may show the question. Only if it still never appears, ` +
+    `they can turn these prompts off by setting ${SKIP_CONFIRM_ENV}=1 in this server's configuration and restarting the app. ` +
+    `That is the user's change to make, not yours.`
+  );
+}
+
+/** What a code is bound to, or null when there is nothing to ask about. */
+export function toldBy(prompt: ConfirmPrompt | null): Told | null {
+  return prompt && prompt.ask !== false ? { message: prompt.message, state: prompt.state } : null;
+}
+
+/**
+ * The answer to a first call on a client with no prompt to show (#313). An
+ * error, so it cannot be read as done. It states only what the server knows:
+ * it never says the user will be asked, or was.
+ *
+ * "client does not support form elicitation" is the SDK's own wording, kept on
+ * purpose: the Claude desktop app (20.12914.0) looks for it in a failed call
+ * from a Code session and reconnects that session in a way that can prompt.
+ */
+export function askInChatMessage(tool: string, prompt: ConfirmPrompt, code: string): string {
+  const choices = Object.keys(prompt.requestedSchema.properties);
+  const offersSave = choices.includes("saveCurrent");
+  return (
+    `${tool} has not run yet: this client does not support form elicitation, so the server cannot ask the user itself. ` +
+    `Nothing in the After Effects project was changed.\n` +
+    `The question for the user: ${prompt.message}\n` +
+    `Ask them this in the chat${tool === "run_batch" ? ", naming the comps rather than their ids," : ""} and wait for their reply. ` +
+    `Ask even if they requested it earlier: they have not seen this description. ` +
+    (offersSave
+      ? `Ask too whether to save the comp's current state first (saveCurrent), so that the revert can itself be reverted. `
+      : "") +
+    `Only after they say yes, make the same call again with confirmationCode: "${code}"` +
+    `${offersSave ? " and saveCurrent true or false, as they chose" : " and nothing else changed"}. ` +
+    `The code works once, for this call only, for ${CODE_TTL_MS / 60_000} minutes. If they say no or do not answer, do not use it. ` +
+    `The server cannot check that you asked, so using the code without their yes is you deciding to discard their work. ` +
+    `If nobody is there to ask, leave it undone and say so; for unattended use the user can turn the question off themselves with ${SKIP_CONFIRM_ENV}=1.`
   );
 }
 
@@ -429,10 +472,9 @@ export async function confirmWithUser(
     }
     if (cannotElicit(e)) {
       // The client said it could show a prompt and then turned out not to
-      // implement it. Refusing would make the tool unusable on that client for
-      // good; going on is exactly what every client without elicitation gets.
-      log(`${tool}: the client advertised elicitation but does not implement it (${errorText(e)}); running without a prompt.`);
-      return { proceed: true, args };
+      // implement it, so it gets what every client without elicitation gets.
+      log(`${tool}: the client advertised elicitation but does not implement it (${errorText(e)}); the agent is told to ask in chat.`);
+      return { proceed: false, cannotAsk: true };
     }
     return { proceed: false, message: notRunMessage(tool, `the confirmation prompt failed (${errorText(e)})`, afterFailure(tool)) };
   } finally {

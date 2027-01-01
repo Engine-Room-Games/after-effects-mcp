@@ -174,8 +174,9 @@ const manifest = {
       type: "boolean",
       title: "Don't ask before deleting comps",
       description:
-        "Skip this extension's own question before deleting a comp, purging unused footage or reverting a comp. " +
-        "Only turn this on if those are always refused without a question ever appearing.",
+        "Skip the question before deleting a comp, purging unused footage or reverting a comp, whether the app " +
+        "shows it or Claude asks in the chat. Turn this on for unattended use, or if those are always refused " +
+        "without a question appearing even after updating the app.",
       default: false,
       required: false,
     },

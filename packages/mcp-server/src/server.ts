@@ -50,7 +50,8 @@ import { AeError, BridgeResetError, BridgeTimeoutError, BridgeUnreachableError, 
 import { resolveRunJsxSource, type ResolvedRunJsxArgs, type RunJsxArgs } from "./tools/runJsxSource.js";
 import { runJsxViaServer } from "./tools/runJsxAssembly.js";
 import { toolAnnotations } from "./tools/annotations.js";
-import { mayAsk, buildPrompt, confirmTimeoutMs, clientCanElicit, confirmWithUser, notRunMessage, preReadFailureMessage, skipConfirm, SKIP_CONFIRM_ENV, type ConfirmOutcome, type ConfirmPrompt } from "./tools/confirm.js";
+import { ConfirmationCodes, splitConfirmationCode } from "./tools/confirmCodes.js";
+import { askInChatMessage, toldBy, mayAsk, buildPrompt, confirmTimeoutMs, clientCanElicit, confirmWithUser, notRunMessage, preReadFailureMessage, skipConfirm, SKIP_CONFIRM_ENV, type ConfirmOutcome, type ConfirmPrompt } from "./tools/confirm.js";
 import {
   disabledOps,
   disabledToolMessage,
@@ -211,6 +212,7 @@ export function createServer(opts: CreateServerOptions = {}) {
   const confirm = opts.confirmWithUser ?? confirmWithUser;
   // The user's own switch, for an app that never shows the prompt (issue #313).
   const askFirst = !skipConfirm();
+  const codes = new ConfirmationCodes();
   if (!askFirst) logger.info(`${SKIP_CONFIRM_ENV} is on: destructive calls run without a confirmation prompt.`);
   const disabled = disabledOps(policy);
   logPolicy(policy);
@@ -836,6 +838,11 @@ export function createServer(opts: CreateServerOptions = {}) {
       return fail(name, invalidArgsText(name, e));
     }
 
+    // Taken off before anything else reads the arguments, so it can never
+    // reach After Effects, even where it is then ignored (issue #313).
+    let confirmationCode: string | undefined;
+    if (mayAsk(name)) ({ args, code: confirmationCode } = splitConfirmationCode(args as Record<string, unknown>));
+
     // A batch step goes straight to the ExtendScript OPS table, so a step
     // naming a switched-off op is that op by another route — `run_jsx` inside
     // `run_batch` runs the script exactly as `run_jsx` would, and so does one
@@ -937,15 +944,24 @@ export function createServer(opts: CreateServerOptions = {}) {
     const onWait = progress.wanted
       ? (message: string) => progress.send({ progress: ++progressStep, message }, `queue-wait progress for ${name}`)
       : undefined;
-    // Ask the person first, for the few tools that throw work away, when — and
-    // only when — the client says it can show a prompt (issue #245;
-    // tools/confirm.ts) and the user has not turned the prompts off (#313).
+    // Ask the person first, for the few tools that throw work away, unless the
+    // user turned that off: in a prompt where the client can show one (issue
+    // #245; tools/confirm.ts), and otherwise through the agent, with a one-time
+    // code (#313; tools/confirmCodes.ts). Where there is a prompt only the
+    // prompt decides, and a code is ignored.
     // Only this session's own place in line is held while they decide
     // (`reserve`): its later writes queue behind the confirmation, so they
     // cannot land before it, and no other session waits on a dialog. The
     // front desk's lock is taken after the answer (`withDesk`).
     let lease: WriteLease | null = null;
-    if (askFirst && mayAsk(name) && clientCanElicit(server.getClientCapabilities())) {
+    if (askFirst && mayAsk(name)) {
+      const canPrompt = clientCanElicit(server.getClientCapabilities());
+      const asRecord = () => args as Record<string, unknown>;
+      // A code that cannot work is refused before the call waits for anything.
+      if (!canPrompt && confirmationCode !== undefined) {
+        const refusal = codes.problem(name, asRecord(), confirmationCode, calledAt);
+        if (refusal) return errorResult(notRunMessage(name, refusal.why, refusal.next));
+      }
       let reserved: WriteLease;
       let reservedAt = 0;
       try {
@@ -963,14 +979,20 @@ export function createServer(opts: CreateServerOptions = {}) {
       // timeout: its sentence says the op may still land, and none was sent.
       const preReadFailure = (e: unknown) =>
         e instanceof BridgeTimeoutError ? errorResult(preReadFailureMessage(name, readOp, e)) : bridgeFailure(e, 0);
-      let prompt: ConfirmPrompt | null;
-      try {
-        prompt = await buildPrompt(name, args as Record<string, unknown>, (op, a) => preRead(op, a, false));
-      } catch (e) {
-        reserved.release();
-        return preReadFailure(e);
+      // Settled by a code rather than by a prompt. With a code in hand the
+      // question is read once, under the full lease below.
+      let byCode = !canPrompt && confirmationCode !== undefined;
+      let prompt: ConfirmPrompt | null = null;
+      if (!byCode) {
+        try {
+          prompt = await buildPrompt(name, asRecord(), (op, a) => preRead(op, a, false));
+        } catch (e) {
+          reserved.release();
+          return preReadFailure(e);
+        }
       }
-      if (prompt && prompt.ask !== false) {
+      if (prompt && prompt.ask !== false && !canPrompt) byCode = true;
+      else if (prompt && prompt.ask !== false) {
         const promptStarted = Date.now();
         // This session's writes queued behind the prompt stop their queue
         // clocks while a person decides, and are told what they waited for.
@@ -993,6 +1015,7 @@ export function createServer(opts: CreateServerOptions = {}) {
           // but a throw here must not leak the reservation or the pause, or
           // every later write in this session would wait for ever.
           reserved.release();
+          codes.withdraw(name, asRecord());
           return errorResult(notRunMessage(name, `the confirmation prompt could not be completed (${(e as Error)?.message ?? String(e)})`));
         } finally {
           // Time spent by a person reading a dialog is not time this call spent
@@ -1000,11 +1023,22 @@ export function createServer(opts: CreateServerOptions = {}) {
           promptMs = Date.now() - promptStarted;
           resumeWaiters();
         }
-        if (!outcome.proceed) {
-          reserved.release();
-          return errorResult(outcome.message);
+        if (!outcome.proceed && outcome.cannotAsk) {
+          byCode = true;
+        } else {
+          // The prompt was answered, or failed: whatever it came to, no code
+          // for this call may run it afterwards.
+          codes.withdraw(name, asRecord());
+          if (!outcome.proceed) {
+            reserved.release();
+            return errorResult(outcome.message);
+          }
+          args = outcome.args;
         }
-        args = outcome.args;
+      }
+      if (byCode && confirmationCode === undefined) {
+        reserved.release();
+        return errorResult(askInChatMessage(name, prompt!, codes.issue(name, asRecord(), toldBy(prompt)!)));
       }
       try {
         lease = await line.withDesk(name, reserved, extra?.signal, onWait);
@@ -1014,7 +1048,20 @@ export function createServer(opts: CreateServerOptions = {}) {
       }
       // What the person approved, re-read under the full lease: no other MCP
       // write can land between this read and the forward.
-      if (prompt?.verify) {
+      if (byCode) {
+        let now: ConfirmPrompt | null;
+        try {
+          now = await buildPrompt(name, asRecord(), (op, a) => preRead(op, a, true));
+        } catch (e) {
+          lease.release();
+          return preReadFailure(e);
+        }
+        const refusal = codes.redeem(name, asRecord(), confirmationCode!, toldBy(now), calledAt);
+        if (refusal) {
+          lease.release();
+          return errorResult(notRunMessage(name, refusal.why, refusal.next));
+        }
+      } else if (prompt?.verify) {
         let why: string | null;
         try {
           why = await prompt.verify((op, a) => preRead(op, a, true));

@@ -550,17 +550,49 @@ would otherwise grow it without limit.
 
 ## Confirmations through elicitation (issue #245)
 
-`delete_comp`, `purge_unused_footage` and `revert_comp` ask the person before
-they run — through MCP elicitation, and only when the client's capabilities
-carry `elicitation.form` (the SDK normalises a bare `elicitation: {}` to that).
-Everything is in `tools/confirm.ts`; `server.ts` calls it after the panel gate.
+`delete_comp`, `purge_unused_footage` and `revert_comp` need the person's yes
+before they run — through MCP elicitation when the client's capabilities carry
+`elicitation.form` (the SDK normalises a bare `elicitation: {}` to that), and
+through the agent, with a one-time code, when they do not (issue #313).
+The question is in `tools/confirm.ts` and the codes in `tools/confirmCodes.ts`;
+`server.ts` calls them after the panel gate.
 `tests/unit/elicitation.mjs` holds every rule below against the real server
 and an SDK client with and without the capability.
 
-- **A client without the capability is unchanged, byte for byte.** No prompt,
-  no pre-read, no extra argument, no wait, the plain `acquire`. A client that
-  advertised it but answers "method not found" (or the SDK refuses for want of
-  the capability) also gets today's behaviour, logged to stderr: refusing
+- **A client that cannot show a prompt is asked through the agent.** Until #313
+  such a client ran the call at once; in a live test the Claude desktop app's
+  Chat tab deleted a comp with no question. That tab's connection declares no
+  elicitation (read from the code of app 20.12914.0; not captured on the wire).
+  Now the first call is an error, "has not run yet", with the question and a
+  code; the same call with `confirmationCode` runs.
+  - *It is not proof.* The server cannot see the chat, so an agent can send the
+    code straight back. The point is that skipping the question becomes a
+    deliberate act against a written instruction. No message claims more.
+  - *One code, one run.* Random, in memory, 10 minutes, bound to the tool and a
+    digest of its parsed arguments. Asking again replaces the earlier code, so
+    one yes cannot run twice.
+  - *Checked where nothing can slip in between.* A hopeless code is refused
+    before queueing; the real check (`redeem`) is under the full write lease,
+    against the question rebuilt there. A changed comp name, purge id set or
+    checkpoint spends the code and runs nothing. A failed read keeps it. A batch
+    is asked about by id with no pre-read, so its code is bound to the steps
+    and not to the comps' names.
+  - *`saveCurrent` is the exception to "exact arguments".* It is the user's
+    answer, which the prompt collects as a field, so a revert's code leaves it
+    out of the digest and instead refuses a call that does not state it.
+  - *It never reaches After Effects.* `splitConfirmationCode` removes it right
+    after validation, whatever the client or setting, and `batchSteps.ts`
+    refuses it on a step at any depth.
+  - *It never outranks a prompt.* With `elicitation.form` the prompt is always
+    sent and a code ignored; anything a prompt comes to also withdraws the
+    live code for that call.
+  - *The words "client does not support form elicitation" are load-bearing.* The
+    desktop app matches them in a failed call from a Code session on its shared
+    connection and gives that session one that can prompt. Seen in its code, not
+    tested live; a miss costs the prompt, not the protection.
+- **"Method not found" is the only other way to have no prompt.** A client that
+  advertised elicitation but answers that (or the SDK refuses for want of
+  the capability) gets the code too, logged to stderr: refusing
   there would make the tool unusable on that client for good. That is the
   *only* fallback (`cannotElicit`) — any other prompt failure may be a person
   who said no (an accept whose content failed the SDK's schema check, a client
@@ -593,11 +625,13 @@ and an SDK client with and without the capability.
   check, so neither is called an answer and neither offers the switch below. All
   three allow the call again when the user asks for it. The server never runs
   the op on that basis, however fast the answer: an instant decline can also be
-  a hook or policy the user set up to say no. Nor is there a `confirmed: true`
-  argument, which the agent could pass itself.
+  a hook or policy the user set up to say no. Nor does a decline hand out a
+  code: that would let the agent turn a real no into a yes.
 - **`AE_MCP_SKIP_CONFIRM` is the way out, and it is meant for the user.** No tool
   sets it, and the refusal tells the agent to leave it to them, but nothing
-  stops an agent that can edit the server's configuration. With it on, the three run as on a client without elicitation. It is read once at
+  stops an agent that can edit the server's configuration. With it on, the three run at once on every client, which is what anything
+  unattended needs (the live driver sets it). The refusal suggests updating the
+  app first: the Code tab of app 20.12914.0 did show the prompt. It is read once at
   startup by `skipConfirm`, which counts only `1`/`true`/`yes`/`on`: the tool
   switches read an unrecognised value as on because on is their safe side, and
   here off is. The `.mcpb` exposes it as a checkbox.

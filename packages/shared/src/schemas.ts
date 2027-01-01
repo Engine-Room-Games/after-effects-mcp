@@ -425,6 +425,14 @@ export const SetComp = z.object({
   frameBlending: z.boolean().optional()
     .describe("Comp frame-blending switch; layers also need frameBlendingType (set_layer)."),
 });
+/**
+ * For the calls that throw work away, on a client with no prompt to show
+ * (issue #313). Read and removed by the server (`tools/confirmCodes.ts`);
+ * After Effects never sees it, and `batchSteps.ts` refuses it on a step.
+ */
+const confirmationCodeParam = z.string().optional()
+  .describe("Only from this same call's own \"has not run yet\" answer, and only once the user has said yes to it in chat. Never on a first call.");
+
 export const DeleteComp = z
   .object({
     compId: z.number(),
@@ -436,6 +444,7 @@ export const DeleteComp = z
       .describe(
         "Delete the comp even though other comps nest it; every precomp layer using it is deleted too (listed in removedFromComps)."
       ),
+    confirmationCode: confirmationCodeParam,
   })
   .strict();
 export const SetActiveComp = z.object({ compId: z.number() });
@@ -480,6 +489,7 @@ export const RevertComp = z
       .describe("Checkpoint the comp's current state first, so the revert itself can be reverted. Its id comes back in savedCheckpoint."),
     keepCheckpoint: z.boolean().optional().meta({ default: true })
       .describe("Keep the checkpoint after reverting to it. Pass false to delete it - only done when the revert verified clean."),
+    confirmationCode: confirmationCodeParam,
   })
   .strict();
 export const DeleteCheckpoints = crossField(
@@ -1257,6 +1267,7 @@ export const RunBatch = z.object({
     .describe("ONE undo step at any size up to 2000 ops, in one blocking call: AE's interface is frozen and no progress is reported until it finishes. Only when the user must be able to undo it with a single Cmd-Z."),
   diff: diffParam,
   diffCompId: diffCompIdParam,
+  confirmationCode: confirmationCodeParam,
 });
 
 // ---------- explore ----------
@@ -1339,6 +1350,7 @@ export const PurgeUnusedFootage = z
       .describe("List what would be removed without removing anything — not even an undo step."),
     folderId: z.number().optional()
       .describe("Folder id (from get_project_summary) to restrict the sweep to, nested folders included. Omit for the whole project."),
+    confirmationCode: confirmationCodeParam,
   })
   .strict();
 
